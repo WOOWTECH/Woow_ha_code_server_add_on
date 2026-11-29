@@ -6,14 +6,14 @@ Podman 4.139.1-11、HA 0.1.18（WOOW HA App Store）及 PaaS／k3s 使用的 `co
 
 ### 目前部署與剩餘工作
 
-以下為 `2026-11-29T09:48:37.278848+00:00` 的唯讀查核快照，後續部署以實際 rollout 收據為準。
+以下為 `2026-11-29T09:59:12.013874+00:00` 的唯讀查核快照，後續部署以實際 rollout 收據為準。
 
 | 項目 | 已確認狀態 | 剩餘工作 |
 |---|---|---|
-| 平台 | 正式站 18.0.2.0.46，無待升級模組 | .47 已由帳戶線切出；code-server 範本安排在其後的獨立發版 |
+| 平台 | 正式站 18.0.2.0.46，無待升級模組 | .47 已由帳戶線切出；code-server 的 [.48 草稿 #2632](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2632) 接在其後 |
 | 新建 code-server 範本 | chart 0.1.12，映像仍是 `20261127.2035` | 合併平台 [#2622](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2622)／[#2623](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2623)，完成正式發布 |
 | 既有服務 12 | 新映像 `20261129.0523`，running，目前單獨釘版 | 正式範本換版後改回跟隨範本，解析目標必須不變 |
-| 既有服務 408 | 映像 `20261127.2035`，running | 正式範本換版後由平台 Redeploy，再核對配對身分及資料 |
+| 既有服務 408 | 新映像 `20261129.0523`，running，Helm revision 6，目前單獨釘版；身分／PVC／工作區檔案數與大小比對通過 | 正式範本換版後改回跟隨範本，解析目標必須不變 |
 | 真人麥克風 | 模型下載、解壓、選擇及重啟保留已驗證 | 尚無真人收音→辨識文字或完整語音對話的驗收紀錄；本輪延後 |
 
 Claude／Codex 正向案例、MCP-02 等待權限、Tasks 看板、排程執行與 N-13 已在 11-29 補驗；HA 商店全新安裝也已補驗。
@@ -527,3 +527,11 @@ Podman 升級兩架構也各完成核心 47／47、原生面板 3／3及持久�
 | Supervisor 舊 map 名稱 | `addons`／`all_addon_configs` 的相容性警告仍保留；另案確認最低 Supervisor 後處理，本輪未改 |
 
 以上未測範圍不計為 PASS；歷史失敗、重跑與原因保留在原收據中。
+
+### 既有服務 408 換版（2026-11-29）
+
+經平台的單一服務釘版及 Redeploy，映像從 `20261127.2035` 換到已核可的 `20261129.0523`，chart 保持 0.1.12、Helm revision 5 → 6。第一次 registry login 遇到 503，DB 交易回滾，原服務維持 running；同一路徑的認證探測恢復 200 後重試成功，保留兩次操作紀錄。
+
+換版後平台記錄 running、無待驗證／排程中作業；pod 2／2 Ready，Agent Connect daemon running／reachable。兩顆 PVC 的 UID／PV、server ID／金鑰雜湊、工作區的 1,516 個檔案與 10,607,703 bytes、兩個 0.2.0 擴充均與換版前一致；bzip2 位於 `/usr/bin/bzip2`。資料目錄多約 110 KB 執行狀態，未把檔案數／大小比對稱作逐檔內容校驗。
+
+12 與 408 號目前均使用同一個正式 digest、均為 pinned；新建服務範本仍是 2035，待平台 .48 發布後兩台一起回到跟隨範本。沒有修改真人語音驗收狀態。

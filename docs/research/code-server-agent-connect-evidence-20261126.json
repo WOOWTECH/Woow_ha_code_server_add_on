@@ -14517,8 +14517,8 @@
     }
   },
   "remainingGates": [
-    "平台範本 PR #2622/#2623、後續正式發版與 stg/prod GitOps 尚未完成；.47 已由帳戶線切出，須按列車順序處理。",
-    "正式範本換版後：12 號從 pinned 回到 template（目標必須不變），408 號 Redeploy 並核對資料與配對身分。",
+    "平台範本 #2622/#2623 及 .48 #2632 尚未完成正式發布；.47 已由帳戶線切出，按列車順序處理。",
+    "12 與 408 號已釘新版且 running；正式範本換版後兩台回到 template，解析目標必須相同。",
     "真人麥克風辨識與完整語音對話未驗收，本輪延後。",
     "已知失敗／限制：Codex-Apporo TOOL-01 FAIL、Apporo MCP-01 UI 不同步、重整後第一次 Enter 可能未送出；未宣稱修好。",
     "未測覆蓋：實體 HA 設備、完整 arm64 HAOS、HA 商店原地更新、公司自有主機；排程已結束篩選顯示未判定。"
@@ -19639,10 +19639,11 @@
   "completedGates20261129": [
     "Claude/Codex positive cases (with the explicit TOOL-01 exception), MCP-02 permission wait, N-13, Tasks and schedule execution have been tested.",
     "bzip2 product fixes were merged, built, approved and released: Podman 4.139.1-11, HA 0.1.18, PaaS/k3s 20261129.0523.",
-    "Podman fresh-build and preserving upgrade on amd64/arm64; real HAOS amd64 WOOW store installation, restart and host reboot have passed their recorded suites."
+    "Podman fresh-build and preserving upgrade on amd64/arm64; real HAOS amd64 WOOW store installation, restart and host reboot have passed their recorded suites.",
+    "Tenant 408 upgraded through the platform to approved image 20261129.0523; pod ready, daemon reachable, PVCs/identity/extensions and workspace file count/bytes preserved. Both existing services now run the same approved image with explicit pins."
   ],
   "currentDeployment20261129": {
-    "checkedAt": "2026-11-29T09:48:37.278848+00:00",
+    "checkedAt": "2026-11-29T09:59:12.013874+00:00",
     "platformVersion": "18.0.2.0.46",
     "templates": [
       {
@@ -19669,10 +19670,10 @@
       {
         "serviceId": 408,
         "state": "running",
-        "deploymentPolicy": "template",
+        "deploymentPolicy": "pinned",
         "observedChartVersion": "0.1.12",
-        "observedHelmRevision": 5,
-        "storedImageTag": "20261127.2035@sha256:4dabc680dd93ef2be1aeb366825faef93eb85ecf6966f8b7f5d1bb290f107dce",
+        "observedHelmRevision": 6,
+        "storedImageTag": "20261129.0523@sha256:d6701dba2d830cb1f53ca475ce465ea6d8a7569ccbc8b9f69a7bd89e1a2fb39b",
         "busy": {
           "redeployQueued": false,
           "initLeaseActive": false,
@@ -19683,7 +19684,8 @@
       }
     ],
     "snapshotOnly": true,
-    "notClaimed": "Platform template cutover, tenant 408 upgrade, and tenant 12 follow-template are pending."
+    "pending": "平台範本正式換版後，12 與 408 號都改回 template，目標不得改變。",
+    "releasePr": "https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2632"
   },
   "bzip2Release20261129": {
     "image": "jcr-prod.woowtech.io/woow-paas-docker-local/code-server:20261129.0523@sha256:d6701dba2d830cb1f53ca475ce465ea6d8a7569ccbc8b9f69a7bd89e1a2fb39b",
@@ -22281,5 +22283,23 @@
       "restrictionValue": 1,
       "fourthNodeDirectRead": false
     }
+  },
+  "tenant408Upgrade20261129": {
+    "result": "PASS",
+    "serviceId": 408,
+    "helmRevisionBefore": "5",
+    "helmRevisionAfter": "6",
+    "image": "code-server:20261129.0523@sha256:d6701dba2d830cb1f53ca475ce465ea6d8a7569ccbc8b9f69a7bd89e1a2fb39b",
+    "pvcsUnchanged": true,
+    "serverIdAndKeypairUnchanged": true,
+    "workspaceFileCountAndBytesUnchanged": true,
+    "extensionsUnchanged": true,
+    "daemonRunningAndReachable": true,
+    "podReady": "2/2",
+    "bzip2": "/usr/bin/bzip2",
+    "piDataBytesDelta": 109606,
+    "realMicrophoneTested": false,
+    "beforeReceipt": "rollout/receipts/svc-9f997d05-before-bzip2-20261129.json",
+    "afterReceipt": "rollout/receipts/svc-9f997d05-after-bzip2-20261129.json"
   }
 }
