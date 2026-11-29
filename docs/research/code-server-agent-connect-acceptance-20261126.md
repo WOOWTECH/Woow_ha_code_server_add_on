@@ -448,6 +448,14 @@ PaaS 同卷升級已在 11-28 隨 `20261127.2035` 驗過並上線。仍未驗收
   （解開後 244 MB、215 MB），Paseo 官方網站的主機語音設定顯示「Local · SenseVoice」與「Local · Kokoro (Chinese and English)」。
 - **修正**：Podman（4.139.1-11）、HA（0.1.18）、PaaS（k3s 用同一顆）三份 Dockerfile 都加裝 `bzip2`，建置時實際打包再解開一個
   `.tar.bz2`，底座若少了它，建置會失敗；PaaS 的成品複驗也以一般使用者身分再測一次。
+- **候選映像實測**（PaaS 候選 `20261129.0442@sha256:d6701dba…`，與 Podman、HA 用同一個 Paseo runtime）：先在 2035 重現「下載後解壓失敗」，
+  再用同一組磁碟區換成候選映像。daemon 沿用先前留下的壓縮檔，約 40 秒解開後把壓縮檔刪掉，英文聽寫模型解開後 662 MB，沒有新的錯誤。
+  接著在 Paseo 官方網站把聽寫改成 SenseVoice、打開語音對話、Speaking 改成 Kokoro (Chinese and English)，兩個模型在一分鐘內下載並解開，
+  設定也寫進 daemon。重啟 daemon 不會重新下載；語音程序要用到時才啟動，閒置 5 分鐘自動結束。收據在證據 JSON 的 `followup20261129`。
+- **影響**：補上後，沒有關閉聽寫的安裝會在 daemon 啟動時把英文聽寫模型下載並解開到資料卷，約 662 MB。
+  先前已經下載失敗的 482 MB 壓縮檔會直接拿來解開，解完刪除。
+- **改用中文**：網站設定 →（主機）Voice → Speech-to-text 選 SenseVoice，按 Save。語音對話在同一頁打開，Listening 選 SenseVoice、
+  Speaking 選 Kokoro (Chinese and English)。改選後，原本的英文模型仍留在資料卷。
 - **仍未驗收**：用真實麥克風講話。這需要有人實際對麥克風講，本輪不使用合成語音冒充麥克風。
 
 ### 發現 2：PaaS 節點上 Codex 的沙盒不能用

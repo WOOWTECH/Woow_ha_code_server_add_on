@@ -14519,7 +14519,7 @@
   "remainingGates": [
     "Released 2026-11-28: Podman #28, HA #31 (0.1.17 in the WOOW HA App Store), k3s #14 and PaaS #805 (code-server:20261127.2035; platform template from 18.0.2.0.43; two existing production tenants upgraded).",
     "Accepted 2026-11-29: Claude and Codex positive cases on the three 0.18.1 clients, MCP-02 permission-wait (approve and deny), N-13, Tasks board and schedule execution. Open: Codex TOOL-01 on Apporo (Codex sandbox on the PaaS node, see followup20261129.findings).",
-    "Voice: images lacked bzip2 (fixed in Podman 4.139.1-11, HA 0.1.18 and the next PaaS image); real-microphone dictation/voice mode is not accepted.",
+    "Voice: images lacked bzip2 (fixed in Podman 4.139.1-11, HA 0.1.18 and the next PaaS image; verified on PaaS candidate 20261129.0442 including the Chinese models chosen in the Web client); real-microphone dictation/voice mode is not accepted.",
     "Real hosts: not covered are physical HA hardware, arm64 HA OS, installation/update through the WOOW HA App Store, and company-owned hosts.",
     "Web client behaviour (not branch defects): the first Enter after a page reload can be ignored (still on 0.18.1), and a message sent right after an MCP refresh triggered from another client can leave the working indicator stuck until reload."
   ],
@@ -16258,6 +16258,13 @@
       "embeddedJsonPointer": "/followup20261129/receipts/voice-readiness",
       "resolution": "Embedded in this public JSON; original workspace path is provenance, not a repository file link.",
       "exactReconstruction": "Python json.dumps(value, indent=2, ensure_ascii=False) + chr(10), UTF-8 (round-trip verified)"
+    },
+    {
+      "sourceReceipt": "evidence/qa1129b/bzip2-candidate-voice.json",
+      "sha256": "f8c2674826a177521826625d59f5d704185920c1876d6e4202d418c21035793d",
+      "embeddedJsonPointer": "/followup20261129/receipts/bzip2-candidate-voice",
+      "resolution": "Embedded in this public JSON; original workspace path is provenance, not a repository file link.",
+      "exactReconstruction": "Python json.dumps(value, indent=2, ensure_ascii=False) + chr(10), UTF-8 (round-trip verified)"
     }
   ],
   "artifactAvailabilityNote": "Original evidence/ paths are provenance identifiers. Use embeddedJsonPointer to resolve published receipts. Two reviewed R4 screenshots are published in this directory; dark/light captures are retained locally and are not public links.",
@@ -16427,7 +16434,7 @@
       ]
     },
     "findings": {
-      "bzip2Missing": "Podman, HA, k3s and PaaS images ship libbz2 but no bzip2 program; Paseo local speech models are .tar.bz2, so the default dictation model download (482440461 bytes) fails at every daemon start with \"tar exited with code 2\" and stays in models/local-speech/.downloads. Fixed by installing bzip2 in Podman 4.139.1-11, HA 0.1.18 and the next PaaS image (k3s uses it).",
+      "bzip2Missing": "Podman, HA, k3s and PaaS images ship libbz2 but no bzip2 program; Paseo local speech models are .tar.bz2, so the default dictation model download (482440461 bytes) fails at every daemon start with \"tar exited with code 2\" and stays in models/local-speech/.downloads. Fixed by installing bzip2 in Podman 4.139.1-11, HA 0.1.18 and the next PaaS image (k3s uses it). Verified on PaaS candidate 20261129.0442@sha256:d6701dba: the leftover archive is reused, extracted (661531226 bytes) and removed; SenseVoice and Kokoro multi-lang chosen in the official client host Voice settings download and extract; no re-download after a daemon restart.",
       "voiceWithQaShim": "SenseVoice (sense-voice-int8, 243957894 bytes extracted) and Kokoro multi-lang (215227172 bytes) download and extract; the official client host Voice page shows them. Real microphone not tested.",
       "codexSandboxOnPaasNode": "kernel.apparmor_restrict_unprivileged_userns=1 + RuntimeDefault seccomp + no_new_privs: bubblewrap cannot create a user namespace; each Codex shell call fails in the sandbox first and auto-review usually re-runs it outside. Decision: keep auto-review, document; no full-access default, no node userns relaxation.",
       "claudeAutoMode": "Claude default mode asks before shared MCP tool calls; Codex auto-review does not.",
@@ -19486,6 +19493,111 @@
         "notTested": {
           "realMicrophone": "needs a person speaking; synthetic speech as fake microphone was refused by the session safety classifier; pairing offers may not be shared in chat"
         }
+      },
+      "bzip2-candidate-voice": {
+        "schema": "agent-connect-bzip2-candidate-voice-v1",
+        "recordedAt": "2026-11-29T04:56:50.473289+00:00",
+        "fixture": "dev-sandbox-cs-bzip2-1129 (chart 0.1.12, local-path PVCs, node z0v3w; deleted after the run)",
+        "candidate": {
+          "image": "jcr-prod.woowtech.io/woow-paas-docker-local/code-server:20261129.0442-pending-approval@sha256:d6701dba2d830cb1f53ca475ce465ea6d8a7569ccbc8b9f69a7bd89e1a2fb39b",
+          "sourceCommit": "a3fcb863760c7ae2a5c9447a3715a72a381b7e4b",
+          "build": "https://git-prod.woowtech.io/woow-paas/paas-odoo-ci/actions/runs/51666",
+          "buildNotes": "all layers cached except the bzip2 step; bzip2 1.0.8-6 (trixie); build-time .tar.bz2 probe and Verify built image passed",
+          "approvalIssue": "https://git-prod.woowtech.io/woow-paas/paas-odoo-ci/issues/840 (test candidate, not to be approved)"
+        },
+        "runtime": "0.17.5-r4-2b20ef5fac0a",
+        "steps": {
+          "releasedBaseline": {
+            "image": "20261127.2035@sha256:4dabc680",
+            "bzip2": null,
+            "features": {
+              "webUi": {
+                "enabled": true
+              }
+            },
+            "defaultDictationArchiveBytes": 482440461,
+            "downloadSeconds": "about 20",
+            "result": "Model download failed: tar exited with code 2; archive left in models/local-speech/.downloads"
+          },
+          "samePvcUpgradeToCandidate": {
+            "secondsUntilReady": 13,
+            "samePvcs": true,
+            "bzip2": "/usr/bin/bzip2",
+            "result": "daemon restarted by the connector service; the leftover archive was reused (no new download), extracted in about 40 s and removed",
+            "installedDir": "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+            "installedBytes": 661531226,
+            "newErrors": 0
+          },
+          "webClientVoiceSettings": {
+            "client": "https://app.paseo.sh 0.18.1 (fresh browser context, newly paired)",
+            "defaultsShown": {
+              "speechToText": "Local · Parakeet v2",
+              "voiceMode": false,
+              "listening": "Local · Parakeet v2",
+              "speaking": "Local · Kokoro (English)"
+            },
+            "speechToTextDialog": "Provider Local/OpenAI, Language Auto-detect, local models with size and Download: Parakeet v2 (Recommended, 482 MB), Parakeet Small, Parakeet v3, Whisper Tiny (English), Whisper Base, Whisper Turbo, SenseVoice (166 MB), Dolphin, GigaAM v3 (Russian), Parakeet (Japanese)",
+            "speakingDialogIncludes": "Kokoro (Chinese and English) 147 MB",
+            "selected": {
+              "speechToText": "sense-voice-int8",
+              "voiceMode": true,
+              "listening": "sense-voice-int8",
+              "speaking": "kokoro-int8-multi-lang-v1_1"
+            },
+            "savedEachDialog": true,
+            "shownAfter": {
+              "speechToText": "Local · SenseVoice",
+              "listening": "Local · SenseVoice",
+              "speaking": "Local · Kokoro (Chinese and English)"
+            }
+          },
+          "daemonAfterSelection": {
+            "configFeatures": {
+              "dictation": {
+                "stt": {
+                  "provider": "local",
+                  "model": "sense-voice-int8"
+                }
+              },
+              "voiceMode": {
+                "enabled": true,
+                "stt": {
+                  "provider": "local",
+                  "model": "sense-voice-int8"
+                },
+                "tts": {
+                  "provider": "local",
+                  "model": "kokoro-int8-multi-lang-v1_1"
+                }
+              }
+            },
+            "installed": [
+              {
+                "dir": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+                "bytes": 243957894
+              },
+              {
+                "dir": "kokoro-int8-multi-lang-v1_1",
+                "bytes": 215227172
+              }
+            ],
+            "secondsFromSaveToInstalled": "under 60",
+            "pendingDownloads": 0,
+            "newErrors": 0
+          },
+          "daemonRestart": {
+            "redownloads": 0,
+            "speechWorkerRunning": false,
+            "daemonRssKiB": 237232,
+            "errorsLast10Min": 0,
+            "note": "the local speech worker is forked on first use and stops after 5 idle minutes (Paseo DEFAULT_IDLE_TTL_MS)"
+          }
+        },
+        "notTested": {
+          "realMicrophone": "needs a person speaking; synthetic speech as a fake microphone is not used",
+          "headlessDictationButton": "no microphone device in the headless browser"
+        },
+        "privacy": "no pairing offer, password, token, browser storage or audio recorded; screenshots kept outside the repository"
       }
     }
   }
