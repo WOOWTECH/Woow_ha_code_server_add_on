@@ -1,23 +1,23 @@
 # code-server Agent Connect 升級與驗收紀錄
 
-**目前狀態（2026-11-29）：bzip2 修正已正式發布，平台範本與既有服務仍在收尾；真人麥克風未驗收。**
+**目前狀態（2026-11-30）：產品來源、正式平台範本與既有服務的版本對齊已完成；真人麥克風依本輪範圍延後。**
 Podman 4.139.1-11、HA 0.1.18（WOOW HA App Store）及 PaaS／k3s 使用的 `code-server:20261129.0523` 已發布，擴充 0.2.0、Paseo runtime `0.17.5-r4-2b20ef5fac0a` 不變。
 本文件記錄的是已執行的驗收，不能統稱「所有測試通過」：Codex／Apporo 的 TOOL-01 仍為失敗，Apporo MCP-01 後端正確但畫面不同步，重整後第一次 Enter 可能未送出。
 
-### 目前部署與剩餘工作
+### 目前部署與結案範圍
 
-以下為 `2026-11-29T09:59:12.013874+00:00` 的唯讀查核快照，後續部署以實際 rollout 收據為準。
+以下為 `2026-11-30T13:03:06.209857+00:00` 的查核結果；11-29 的部署快照保留於證據 JSON，已由 `currentDeployment20261130` 接替。
 
-| 項目 | 已確認狀態 | 剩餘工作 |
+| 項目 | 已確認狀態 | 本輪處理 |
 |---|---|---|
-| 平台 | 正式站 18.0.2.0.46，無待升級模組 | .47 已由帳戶線切出；code-server 的 [.48 草稿 #2632](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2632) 接在其後 |
-| 新建 code-server 範本 | chart 0.1.12，映像仍是 `20261127.2035` | 合併平台 [#2622](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2622)／[#2623](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2623)，完成正式發布 |
-| 既有服務 12 | 新映像 `20261129.0523`，running，目前單獨釘版 | 正式範本換版後改回跟隨範本，解析目標必須不變 |
-| 既有服務 408 | 新映像 `20261129.0523`，running，Helm revision 6，目前單獨釘版；身分／PVC／工作區檔案數與大小比對通過 | 正式範本換版後改回跟隨範本，解析目標必須不變 |
-| 真人麥克風 | 模型下載、解壓、選擇及重啟保留已驗證 | 尚無真人收音→辨識文字或完整語音對話的驗收紀錄；本輪延後 |
+| 平台 | 測試站與正式站均為 18.0.2.0.48，pending 0，映像與升級 marker 一致 | [來源 #2632](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2632)、[測試站 CD #635](https://git-prod.woowtech.io/woow-paas/paas-app-bundle-cd/pulls/635)、[正式站 CD #636](https://git-prod.woowtech.io/woow-paas/paas-app-bundle-cd/pulls/636) 已合併並完成部署驗收；未發布 .47 草稿已關閉 |
+| 新建 code-server 範本 | chart 0.1.12，精確映像 `20261129.0523@sha256:d6701dba2d830cb1f53ca475ce465ea6d8a7569ccbc8b9f69a7bd89e1a2fb39b` | [#2622](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2622)／[#2623](https://git-prod.woowtech.io/odoo-addons/woow_paas_platform/pulls/2623) 已合併；正式資料庫讀回一致 |
+| 既有服務 12 | 同一新映像，running，Helm revision 15，已回到跟隨範本 | 解析目標不變；只改平台政策，沒有重新部署，pod／PVC 保持相同 |
+| 既有服務 408 | 同一新映像，running，Helm revision 6，已回到跟隨範本 | 解析目標不變；只改平台政策，沒有重新部署，pod／PVC 保持相同；11-29 的身分與工作區檢查保留 |
+| 真人麥克風 | 模型下載、解壓、選擇及重啟保留已驗證 | 尚無真人收音→辨識文字或完整語音對話紀錄；本輪延後，不能計為通過 |
 
-Claude／Codex 正向案例、MCP-02 等待權限、Tasks 看板、排程執行與 N-13 已在 11-29 補驗；HA 商店全新安裝也已補驗。
-歷史段落中的「未登入」「額度不足」「候選已清除」描述各輪當時狀態；目前有效待辦僅以上表與下方「已知問題與覆蓋限制」為準。
+本輪以版本對齊及驗收紀錄整理結案；已知產品問題與未測範圍明列保留。Claude／Codex 正向案例、MCP-02 等待權限、Tasks 看板、排程執行與 N-13 已在 11-29 補驗；HA 商店全新安裝也已補驗。
+歷史段落中的「未登入」「額度不足」「候選已清除」描述各輪當時狀態；目前有效狀態以上表、文末「2026-11-30 平台發布與版本對齊」及「已知問題與覆蓋限制」為準。
 
 **R3 候選已撤回核可；R4 成品已完成建置、全新安裝三站 47 項與保留資料的升級測試。** HA 成品比較掃描發現
 esbuild 內嵌舊 Go binary 新增 19 項漏洞（1 Critical、18 High）。R4 固定 esbuild `0.28.2`
@@ -106,7 +106,7 @@ PaaS 正式映像由建置 [51700](https://git-prod.woowtech.io/woow-paas/paas-o
 升格 [51704](https://git-prod.woowtech.io/woow-paas/paas-odoo-ci/actions/runs/51704) 發布；digest 與已驗候選 51666 相同。
 升格是 registry retag，不重建映像。此正式映像取代先前的 `20261127.2035`；11-27 已逾時清除的候選不是目前可用成品。
 
-同事實測：Podman 依 main README 使用 4.139.1-11；HA 從商店安裝 0.1.18；PaaS 先確認實際 image tag，範本正式換版前新服務仍會取得 2035。
+同事實測：Podman 依 main README 使用 4.139.1-11；HA 從商店安裝 0.1.18；PaaS 正式範本已對齊 20261129.0523，仍應核對服務實際 image tag／digest。
 先核對 runtime 為 `0.17.5-r4-2b20ef5fac0a`；三站操作見 [Agent Connect 操作說明](https://github.com/WOOWTECH/Woow_podman_code_server_package/blob/main/CONNECTORS.md)。
 
 ## 本輪證據範圍
@@ -534,4 +534,19 @@ Podman 升級兩架構也各完成核心 47／47、原生面板 3／3及持久�
 
 換版後平台記錄 running、無待驗證／排程中作業；pod 2／2 Ready，Agent Connect daemon running／reachable。兩顆 PVC 的 UID／PV、server ID／金鑰雜湊、工作區的 1,516 個檔案與 10,607,703 bytes、兩個 0.2.0 擴充均與換版前一致；bzip2 位於 `/usr/bin/bzip2`。資料目錄多約 110 KB 執行狀態，未把檔案數／大小比對稱作逐檔內容校驗。
 
-12 與 408 號目前均使用同一個正式 digest、均為 pinned；新建服務範本仍是 2035，待平台 .48 發布後兩台一起回到跟隨範本。沒有修改真人語音驗收狀態。
+11-29 換版後兩台曾以 pinned 使用新映像；11-30 平台 .48 正式範本對齊後，12／408 已回到跟隨範本，目標與 Helm revision 不變，沒有再次部署。真人語音仍未驗收。
+
+## 2026-11-30 平台發布與版本對齊
+
+平台 `v18.0.2.0.48` 固定來源 `68fce74ff08ea834901ffa5b61f778b4f959932d`，正式映像為
+`paas-odoo-official:20261130.0759@sha256:80f5f80856324c3c1f2a220c174dde6541db86138fb580c19de53c90068a1192`。
+[人工核可 #864](https://git-prod.woowtech.io/woow-paas/paas-odoo-ci/issues/864) 後的
+[實際建置 52801](https://git-prod.woowtech.io/woow-paas/paas-odoo-ci/actions/runs/52801) 取碼、建置、映像版本／官方執行環境驗證與推送均成功；獨立拉取後，1,573 個平台來源檔案雜湊與受測來源全數相同。錢包為 18.0.1.0.1，Odoo core 維持 18.0-20250807。
+
+發布範圍還包含已合併的帳戶、通知、HA OAuth、折讓，以及金流／LINE 相依更新。測試站的 LINE 兩模組維持未安裝；正式站原已安裝，部署後已核對其新版。HA OAuth 升級會自動補平台網域 wildcard（預設 `https://*.woowtech.io/auth/external/woow/callback`）；信任範圍未限縮為資料庫內已登記的服務，與已審核來源一致。
+
+正式部署前的 PG／FS 快照 `snap-paas-odoo-platform-{pg,fs}-pre48-202611301238` 均 readyToUse=true、markRemoved=false；原生備份 `pre-upgrade/2026-11-30T12:38:31Z` 已 Verified，備份對應前一版 .46，無 skipped_reason。測試站與正式站升級閘、post-verify、cron-wait、Fleet、web／cron Ready、DB 版本、pending 0、完成 marker 與精確範本映像均已驗收；公開健康／登入／平台入口分別為 HTTP 200／200／303。
+
+平台合併前的 191 與 137 項相關回歸、11 項 Code Server seed，以及發布映像的 21 項金流／LINE／錢包案例均有通過紀錄；前兩批有重疊，不相加為唯一案例數。沒有重跑整套 Odoo 測試，也沒有重跑或改判既有 Codex／Apporo 失敗。驗證腳本的初次啟動問題與後續修正、Python 健康探測收到 Cloudflare 403／1010（curl 實測正常）均保留診斷，暫存驗證環境已移除。
+
+12／408 的 follow 先在回滾交易中驗證解析目標相同，再提交政策變更；pod UID、映像、重啟次數、PVC UID／PV 與 Helm revision（15／6）保持相同。此步沒有重新部署，也沒有重新配對或執行模型案例。可重讀的去敏結案收據嵌於證據 JSON 的 `alignmentCloseout20261130`。
