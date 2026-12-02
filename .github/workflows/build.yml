@@ -103,6 +103,9 @@ jobs:
       - name: Unicode-space patch refuses partial application
         run: node --test tests/f1-patch.test.mjs
 
+      - name: pi-seed settings migration is idempotent and never fails the start
+        run: node --test tests/pi-seed-migration.test.mjs
+
       - name: Install pinned shared-agent test dependencies
         run: npm ci --prefix rootfs/opt/woow-agent-tools --omit=dev
 
