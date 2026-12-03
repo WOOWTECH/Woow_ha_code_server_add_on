@@ -118,6 +118,9 @@ jobs:
       - name: Claude state migration preserves existing credentials
         run: sh tests/migrate-claude-state.sh
 
+      - name: Sidebar panel is enabled once, never re-POSTed
+        run: sh tests/ingress-panel.sh
+
   # A version with a Release is what the App Store ships (registry
   # ref_policy: release), so its image is never rebuilt under the same tag.
   # Pushes that do not bump config.yaml therefore build only on PRs; the next
