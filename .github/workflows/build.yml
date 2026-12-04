@@ -103,6 +103,9 @@ jobs:
       - name: Unicode-space patch refuses partial application
         run: node --test tests/f1-patch.test.mjs
 
+      - name: pi-seed settings migration is idempotent and never fails the start
+        run: node --test tests/pi-seed-migration.test.mjs
+
       - name: Install pinned shared-agent test dependencies
         run: npm ci --prefix rootfs/opt/woow-agent-tools --omit=dev
 
@@ -114,6 +117,9 @@ jobs:
 
       - name: Claude state migration preserves existing credentials
         run: sh tests/migrate-claude-state.sh
+
+      - name: Sidebar panel is enabled once, never re-POSTed
+        run: sh tests/ingress-panel.sh
 
   # A version with a Release is what the App Store ships (registry
   # ref_policy: release), so its image is never rebuilt under the same tag.
