@@ -9,6 +9,7 @@
 - Omnigent's "Refresh shared MCP" works with the new Pi and Claude Code. Pi refresh now also waits for servers whose tools are only reached through codemode.
 - A bash command that pi runs and that is killed by a signal is now reported as failed (exit code 143 for SIGTERM). This was fixed in Pi itself, so the old check script `f4-signal-repro.mjs` is gone.
 - Start no longer makes Home Assistant log `ValueError: Overwriting panel local_woow_ha_code_server` (and the Supervisor `Failed to update the Ingress panel`). The add-on asked to turn the sidebar panel on at every start; it now checks first and asks only when the panel is off, so a new install still gets the panel. This also happened on 0.1.18.
+- Known limitation, documented: on the Home Assistant add-on Codex's own sandbox (bubblewrap) does not work under the HA Supervisor. A sandboxed Codex command fails with `bwrap: Failed to make / slave: Permission denied`; commands you approve, or that Codex runs with escalated permissions, do run. 0.1.18 behaves the same, so this is not a regression. The add-on's AppArmor profile and privileges are unchanged. Details: `security/codex/README.md`.
 - Options, the base image and the data layout are unchanged.
 
 ## 0.1.18

@@ -143,6 +143,8 @@ MIT
 
 Native Codex and the ACP adapter use the same scoped bubblewrap compatibility launcher. See [sandbox setup and isolation verification](security/codex/README.md) for optional host profiles and the live probe. Existing sandbox and login settings are retained.
 
+**On this HA add-on the Codex sandbox does not work.** Under the HA Supervisor, bubblewrap cannot set up its mounts: every sandboxed Codex command (terminal or ACP sidebar) fails with `bwrap: Failed to make / slave: Permission denied`. Commands you approve, or that Codex runs with escalated permissions, do run, outside the sandbox. This was already the case in 0.1.18 (observed 2026-12-03 on 0.1.18 and 0.1.19); it is not a regression. The add-on does not change its AppArmor profile or ask for `privileged` to work around it.
+
 ## 50-project regression and application lab
 
 The opt-in [qa/project-lab/README.md](qa/project-lab/README.md) contains 50 runnable prototypes, 510 functional fixtures, HTTP/UTF-8 regressions, extracted-download execution, and configurable browser/IDE tooling. CI runs local acceptance without model credentials. Historical three-platform results and remaining limitations are documented separately. The suite is source-only and does not change image versions or start services automatically.
