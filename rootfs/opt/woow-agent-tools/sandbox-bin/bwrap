@@ -8,5 +8,14 @@ case "$last_arg" in
   /bin/true|/usr/bin/true)
     exec /usr/bin/bwrap "$@" 2> >(sed -u -E "/^bwrap: Can't mount proc on \/proc: (Operation not permitted|Permission denied|Invalid argument)$/s|on /proc:|on /newroot/proc:|" >&2)
     ;;
-  *) exec /usr/bin/bwrap "$@" ;;
+  *)
+    # Under the HA Supervisor, Docker's default AppArmor profile denies mount,
+    # so bwrap fails before the command starts (pipeline #278, DOCS.md
+    # "Codex sandbox"). Probe that exact denial and add one hint line; the
+    # real call below is unchanged and prints its own error.
+    if [ "$(/usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>&1 </dev/null)" = 'bwrap: Failed to make / slave: Permission denied' ]; then
+      echo "woow-codex: Codex's sandbox cannot run inside the Home Assistant add-on: the Supervisor's AppArmor policy denies mounts. See the add-on Documentation, section \"Codex sandbox\"." >&2
+    fi
+    exec /usr/bin/bwrap "$@"
+    ;;
 esac
