@@ -51,7 +51,10 @@ BASE = ['s6-rc: info: service s6rc-oneshot-runner: starting',
         's6-rc: info: service init-mosquitto: starting', 's6-rc: info: service init-mosquitto successfully started',
         's6-rc: info: service nginx-direct: starting', 's6-rc: info: service nginx-direct successfully started',
         's6-rc: info: service init-woow: starting']
-CONTROL_LOG = log(*BASE, ('INFO', 'init-woow: workspace directory /share/projects ready'), ('INFO', V.DONE_LINE),
+STEP4 = 'init-woow: workspace directory /share/projects ready'  # init-woow step 4, after the first reset check
+STEP4_REASON = ('init-woow logged its step-4 line ("init-woow: workspace directory ... ready"): the start passed the '
+                'first reset check and did not stop there')
+CONTROL_LOG = log(*BASE, ('INFO', STEP4), ('INFO', V.DONE_LINE),
                   's6-rc: info: service init-woow successfully started',
                   *[x for s in ('init-user', 'init-code-server', 'woow-connectors') for x in
                     (f's6-rc: info: service {s}: starting', f's6-rc: info: service {s} successfully started')],
@@ -155,6 +158,14 @@ class LogParsing(unittest.TestCase):
             self.assertFalse(V.analyze_log(log(text))['done_line'], text)
         self.assertFalse(V.analyze_log(log(('INFO', 'init-woow: done twice')))['done_line'])
 
+    def test_the_step_4_line(self):
+        self.assertTrue(V.analyze_log(log(('INFO', STEP4)))['workspace_line'])
+        self.assertTrue(V.analyze_log(log(('INFO', 'init-woow: workspace directory /config/my projects ready')))['workspace_line'])
+        for text in ('echo init-woow: workspace directory /x ready', 'init-woow: workspace directory /x ready.',
+                     'init-woow: workspace directory  ready', ('INFO', 'init-woow: workspace directory /x created')):
+            self.assertFalse(V.analyze_log(log(text))['workspace_line'], text)
+        self.assertFalse(V.analyze_log(stop_log(V.OPTION_MESSAGE))['workspace_line'])
+
     def test_helper_message_is_raw_and_exact(self):
         msg = V.RECEIPT_MESSAGE.format(receipt=V.DEFAULT_RECEIPT)
         lines = V.analyze_log(log(msg))['lines']
@@ -180,7 +191,9 @@ class Control(unittest.TestCase):
         samples = {
             'watchdog': control_obs(started=False, detail='the watchdog did not answer within 300 s', time_to_healthy_s=None),
             'no done': control_obs(log=CONTROL_LOG.replace(V.DONE_LINE, 'init-woow: almost')),
-            'no markers': control_obs(log=log(*BASE, ('INFO', V.DONE_LINE))),
+            'no markers': control_obs(log=log(*BASE, ('INFO', STEP4), ('INFO', V.DONE_LINE))),
+            # Without it in S0, its absence after a stop could also mean the line is not logged at all.
+            'no step-4 line': control_obs(log=CONTROL_LOG.replace(STEP4, 'init-woow: workspace ready')),
             'missing seed': control_obs(footprints={**ALL_FOOTPRINTS, 'data/pi-agent': False}),
             'stop message': control_obs(log=CONTROL_LOG + log(('ERROR', V.STOP_LINE))),
             'driver error': control_obs(error='DockerError: boom'),
@@ -191,6 +204,7 @@ class Control(unittest.TestCase):
                 's6-rc: info: service woow-connectors successfully started\n', '')),
         }
         expected_reason = {'watchdog': 'watchdog check did not pass', 'no done': V.DONE_LINE, 'no markers': 'code-server start marker',
+                           'no step-4 line': 'step-4 line',
                            'missing seed': 'data/pi-agent', 'stop message': 'reset stop message', 'driver error': 'driver error',
                            'setup': 'a receipt exists',
                            'dependent not started': 's6-rc does not report these dependents started in the control log: woow-connectors'}
@@ -300,6 +314,11 @@ class Scenarios(unittest.TestCase):
                 {added: mentry('dir', 50), pi: mentry('dir', 10, mtime_ns=2)}))), [], f'written inside the pre-seeded data: {added}'),
             'pre-seeded directory written': (S1B, stop_obs(S1B, preseed=seeded(after=edited({pi: mentry('dir', 10, mtime_ns=2)}))),
                                              [], 'entries of pre-seeded directories changed (created and removed again): data/pi-agent'),
+            # Stopped at the second check: on fresh data step 4 also writes share/projects (a later path), but the log
+            # alone already shows it.
+            'stopped at the second check (step-4 line)': (S2, stop_obs(S2, log(*BASE, ('INFO', STEP4), S2['trigger'],
+                                                                                  ('ERROR', V.STOP_LINE), V.RC_INIT_FATAL)),
+                                                           [], STEP4_REASON),
         }
         for name, (spec, obs, dependents, reason) in samples.items():
             with self.subTest(name):
@@ -472,7 +491,7 @@ class Scenarios(unittest.TestCase):
                 {'id': 'S1b', 'title': 't', **self.verdict(S1B, stop_obs(S1B, preseed=deleted))}]
         lines = V.summary_table(CONTROL, rows, 186)
         text = '\n'.join(lines)
-        self.assertIn('| S1 t | CONFIRMED | yes / yes / yes | no | exited 1 after 12.0 s |', text)
+        self.assertIn('| S1 t | CONFIRMED | yes / yes / yes / yes | no | exited 1 after 12.0 s |', text)
         self.assertIn('| S0 control | OK | done logged | healthy after 42.0 s |', text)
         self.assertIn('| none / unchanged | none seeded |', text)
         self.assertIn(f'| S2b t | CONFIRMED |', text)
@@ -756,6 +775,7 @@ class Upgrade(unittest.TestCase):
             '0.1.21 saved the options': lambda o: o['old'].update(requests=['POST /addons/self/options 200']) or o,
             '0.1.21 did not log done': lambda o: o['old'].update(log=log(*BASE, ('INFO', V.OLD_CLEARED_LINE))) or o,
             'no normal-start writes across 0.1.21': lambda o: self.edit(o, 'after_old', {p: None for p in V.NORMAL_START_WRITES}),
+            '0.1.21 still running after docker stop': lambda o: o['old']['container'].update(exited=False, finished_at=ZERO_TIME) or o,
             'no normal-start writes across 0.1.22 (a reused listing)': lambda o: o['manifests'].update(
                 after_new=manifest_at(o['manifests']['after_old']['entries'], U_TIMES['m2'])) or o,
             'after_new taken before 0.1.22 finished': lambda o: o['manifests']['after_new'].update(
@@ -769,6 +789,21 @@ class Upgrade(unittest.TestCase):
                 r = self.verdict(U1, change(u1_obs()))
                 self.assertEqual(V.INCONCLUSIVE, r['verdict'], r['reasons'])
                 self.assertEqual(2, V.overall(CONTROL, [r])[0])
+
+    def test_u1_each_normal_start_write_is_needed(self):
+        # One of the two writes missing across one start is enough for a doubt, for each version.
+        e = lambda o, m: o['manifests'][m]['entries']
+        for version, manifest in (('0.1.21', 'after_old'), ('0.1.22', 'after_new')):
+            for path in V.NORMAL_START_WRITES:
+                with self.subTest(version, path=path):
+                    o = u1_obs()
+                    if manifest == 'after_old':
+                        e(o, 'after_old').pop(path)  # 0.1.21 did not write it; 0.1.22 then writes it new
+                    else:
+                        e(o, 'after_new')[path] = copy.deepcopy(e(o, 'after_old')[path])  # 0.1.22 left it as it was
+                    r = self.verdict(U1, o)
+                    self.assertEqual(V.INCONCLUSIVE, r['verdict'], r['reasons'])
+                    self.assertEqual([f'the manifests do not show {version}\'s normal start writing {path}'], r['reasons'])
 
     def test_setup_and_driver_problems(self):
         obs = u1_obs()
@@ -808,6 +843,8 @@ class Upgrade(unittest.TestCase):
                                      'not exactly'),
             'after_new copied from after_old': (lambda o: o['manifests'].update(after_new=copy.deepcopy(o['manifests']['after_old'])) or o,
                                                 'not after the container finished'),
+            '0.1.21 still running after docker stop': (lambda o: o['old']['container'].update(exited=False, finished_at=ZERO_TIME) or o,
+                                                       '0.1.21 had not exited after docker stop'),
         }
         for name, (change, words) in samples.items():
             for spec in (U2, U2B):
@@ -837,6 +874,16 @@ class Upgrade(unittest.TestCase):
                 r = self.verdict(U2, change(u2_obs(U2)))
                 self.assertEqual(verdict, r['verdict'], r['reasons'])
                 self.assertTrue(any(x.startswith(reason) for x in r['reasons']), r['reasons'])
+        # Stopped at the second check: 0.1.21 made the workspace, so step 4 wrote nothing and the manifests are the
+        # same; only the log shows that the start went past the first check.
+        for spec in (U2, U2B):
+            with self.subTest('stopped at the second check', spec=spec['id']):
+                o = u2_obs(spec)
+                o['new']['log'] = log(*BASE, ('INFO', STEP4), spec['trigger'], ('ERROR', V.STOP_LINE), V.RC_INIT_FATAL)
+                r = self.verdict(spec, o)
+                self.assertEqual(V.CONTRADICTED, r['verdict'], r['reasons'])
+                self.assertEqual([STEP4_REASON], r['reasons'])
+                self.assertTrue(r['facts']['new']['workspace_line'])
         # The other trigger's message: the stop path for this scenario was not observed as specified.
         r = self.verdict(U2B, {**u2_obs(U2B), 'new': {**u2_obs(U2B)['new'], 'log': stop_log(V.OPTION_MESSAGE)}})
         self.assertEqual(V.PARTIAL, r['verdict'], r['reasons'])
@@ -855,7 +902,8 @@ class Upgrade(unittest.TestCase):
                       'receipt absent; pre-seeded files kept; normal-start writes seen: data/vscode/User/settings.json, '
                       'data/.zsh_history |', text)
         self.assertIn("| U2 t | CONFIRMED | healthy after 3.0 s / expected / 404 | file of 21 bytes '2026-12-12T01:00:02Z' / "
-                      'all deleted or replaced | reset message / stop line / no done: yes / yes / yes; exited 1 after 3.4 s | '
+                      'all deleted or replaced | reset message / stop line / no done / no step-4 line (stopped at the first '
+                      'check): yes / yes / yes / yes; exited 1 after 3.4 s | '
                       'unchanged (9 entries); receipt unchanged |', text)
         self.assertIn('| U2b t | NOT_RUN | | | | |', text)
 
@@ -974,6 +1022,26 @@ class SourceStrings(unittest.TestCase):
         self.assertTrue(V.source_strings_problems(init_woow, helper.replace('is present, or', 'exists, or')))
         self.assertTrue(V.source_strings_problems(init_woow, helper.replace('WOOW_RESET_RECEIPT', 'RECEIPT')))
         self.assertTrue(V.source_strings_problems(init_woow, helper, "bashio::log.info 'Launching code-server'"))
+
+    def test_the_step_4_line_must_sit_between_the_first_two_checks(self):
+        init_woow, helper = self.read()
+        lines = init_woow.splitlines(keepends=True)
+        at = next(i for i, line in enumerate(lines) if line.strip() == V.WORKSPACE_SOURCE)
+        calls = [i for i, line in enumerate(lines) if line.strip() == V.RESET_CHECK_CALL]
+        self.assertEqual(3, len(calls))  # steps 3, 5 and 9
+        self.assertTrue(calls[0] < at < calls[1])
+        moved = lines[:at] + lines[at + 1:calls[1] + 1] + [lines[at]] + lines[calls[1] + 1:]  # after the second check
+        samples = {'removed': init_woow.replace(V.WORKSPACE_SOURCE, 'mkdir -p "${CONFIG_PATH}"'),
+                   'reworded': init_woow.replace('directory ${CONFIG_PATH} ready', 'directory ${CONFIG_PATH} created'),
+                   'twice': init_woow.replace(V.WORKSPACE_SOURCE, V.WORKSPACE_SOURCE + '\n' + V.WORKSPACE_SOURCE),
+                   'after the second check': ''.join(moved),
+                   'before the first check': init_woow.replace(V.WORKSPACE_SOURCE + '\n', '', 1).replace(
+                       V.RESET_CHECK_CALL + '\n', V.WORKSPACE_SOURCE + '\n' + V.RESET_CHECK_CALL + '\n', 1)}
+        for name, text in samples.items():
+            with self.subTest(name):
+                self.assertNotEqual(text, init_woow)
+                problems = V.source_strings_problems(text, helper)
+                self.assertTrue(any('between its first and second check_reset_guard call' in p for p in problems), problems)
 
 
 TOOLING = os.environ.get('STOP_PATH_TOOLING')

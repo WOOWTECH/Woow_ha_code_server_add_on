@@ -305,7 +305,8 @@ jobs:
     runs-on: ubuntu-latest
     # S0 (up to 6 min), five stop scenarios (up to 10 min each) and three
     # upgrade scenarios (0.1.21 up to 6 min, then 0.1.22 up to 10 min each)
-    # fit with the setup and the 0.1.21 pull; the last run took 5 min.
+    # fit with the setup and the 0.1.21 pull; the first run with all of them
+    # took 10 min.
     timeout-minutes: 110
     permissions:
       contents: read
@@ -402,11 +403,17 @@ jobs:
           grep -Fxq "Loaded image: upgrade-comparison/${COMPONENT}:new" <<< "${out}"
 
       - name: Pull the released 0.1.21 image (pinned by digest)
+        id: pull-old
         # Public on GHCR: no credentials. The driver checks its labels, the
-        # digest and its reset files against the released commit.
+        # digest and its reset files against the released commit. A failed
+        # pull does not skip the stop scenarios: the run step gets this step's
+        # outcome and gives U1, U2 and U2b NOT_RUN, which fails the job.
+        continue-on-error: true
         run: docker pull "${OLD_IMAGE}"
 
       - name: Run the stop-path scenarios
+        env:
+          OLD_PULL: ${{ steps.pull-old.outcome }}
         run: >-
           python3 source/tests/stop-path/stop_path.py run
           --tooling tooling/.addon-sync --source source
@@ -414,6 +421,7 @@ jobs:
           --sbom "${RUNNER_TEMP}/sbom/${COMPONENT}.syft.json"
           --archive-manifest "${RUNNER_TEMP}/archive-manifest.json"
           --old-image "${OLD_IMAGE}" --old-source released-0.1.21 --old-revision "${OLD_REVISION}"
+          --old-pull "${OLD_PULL}"
           --evidence "${EVIDENCE}" --work "${RUNNER_TEMP}/stop-path-work"
 
       - name: Self-check the evidence

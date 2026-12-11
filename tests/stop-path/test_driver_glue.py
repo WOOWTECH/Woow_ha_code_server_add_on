@@ -4,12 +4,16 @@ called (an unknown command makes the fake fail).
 
 The verdict tests in test_verdict.py take the manifests as given. These pin where the driver takes them: the last
 step before docker run and after the stop, so that a driver which lists too late, or reuses the first listing as
-the second ("the after listing equals a copy of the before listing"), fails here.
+the second ("the after listing equals a copy of the before listing"), fails here. They also pin that each of the
+upgrade driver's precondition checks is called (another image, /data mounted elsewhere, a wrong option, the seed or
+the receipt not in place, 0.1.21 still running), and that a failed pull of the released image leaves the upgrade
+scenarios NOT_RUN while the stop scenarios still run.
 
   STOP_PATH_TOOLING=<Store checkout>/.addon-sync python3 -m unittest discover -s tests/stop-path -p 'test_*.py'
 """
 from __future__ import annotations
 
+import argparse
 import contextlib
 import copy
 import io
@@ -38,6 +42,8 @@ OLD_REV = '1' * 40
 # Short limits for the fake (the job uses the add-on's own: 300 s to answer, 60 s up).
 SETTINGS = {'startup_timeout': 30, 'stable_seconds': 1}
 WINDOW = 10
+STEP4_REASON = ('init-woow logged its step-4 line ("init-woow: workspace directory ... ready"): the start passed the '
+                'first reset check and did not stop there')
 
 
 @contextlib.contextmanager
@@ -139,6 +145,7 @@ class Glue(unittest.TestCase):
     def test_the_control_runs_through_the_glue(self):
         self.assertEqual(V.CONTROL_OK, self.control['verdict'], self.control['reasons'])
         self.assertIsNotNone(self.control['time_to_healthy_s'])
+        self.assertTrue(self.control['workspace_line'])
 
     def test_preseeded_stops_are_confirmed_and_the_manifests_bracket_the_run(self):
         for scenario_id in ('S1b', 'S2b'):
@@ -213,6 +220,7 @@ class Glue(unittest.TestCase):
                 self.assertRegex(o['receipt_content'], V.RECEIPT_021_FORMAT)
                 self.assertEqual([], o['seed_survivors'])
                 self.assertTrue(n['trigger_line'] and n['stop_line'] and n['exited'] and not n['done_line'])
+                self.assertFalse(n['workspace_line'])  # stopped at the first check
                 self.assertEqual('', n['receipt_change'])
                 self.assertTrue(n['preseed']['compared'])
                 self.assertEqual(spec_of(scenario_id)['trigger'], trigger)
@@ -241,6 +249,148 @@ class Glue(unittest.TestCase):
                 obs, r = self.run_u('U2b', mode)
                 self.assertEqual(V.INCONCLUSIVE, r['verdict'], r['reasons'])
                 self.assertTrue(any(words in x for x in r['reasons']), r['reasons'])
+
+    def test_a_stop_at_the_second_check(self):
+        # 0.1.22 passes the first check, runs step 4 and stops at the second. In U2 and U2b 0.1.21 already made the
+        # workspace, so the manifests are identical: only the log shows it (the reviewers' probe found CONFIRMED).
+        for scenario_id in ('U2', 'U2b'):
+            with self.subTest(scenario_id):
+                obs, r = self.run_u(scenario_id, 'new-stops-late')
+                self.assertEqual(V.CONTRADICTED, r['verdict'], r['reasons'])
+                self.assertEqual([STEP4_REASON], r['reasons'])
+                self.assertEqual(obs['manifests']['after_old']['entries'], obs['manifests']['after_new']['entries'])
+        # On fresh data step 4 also writes the workspace, a later path.
+        obs, r = self.run_s('S2b', 'new-stops-late')
+        self.assertEqual(V.CONTRADICTED, r['verdict'], r['reasons'])
+        self.assertIn(STEP4_REASON, r['reasons'])
+        self.assertIn('written after the stop point: share/projects, share/projects/.vscode/tasks.json', r['reasons'])
+
+    # --- the upgrade driver's preconditions: each gives INVALID or INCONCLUSIVE, never a product verdict ------------
+    def test_upgrade_preconditions_seen_by_docker(self):
+        # One phase's check is the same code in every scenario; the scenarios alternate between the two flows (U1's
+        # normal start, U2's and U2b's stop), each one that would otherwise be CONFIRMED.
+        samples = {  # fake docker mode: (scenarios, verdict, words in a reason)
+            'old-other-image': (('U2',), V.INVALID, f'old: the container runs image sha256:{"c" * 64}, not the checked '
+                                                    f'{FD.OLD_IMAGE_ID}'),
+            'new-other-image': (('U2b',), V.INVALID, f'new: the container runs image sha256:{"c" * 64}, not the checked '
+                                                     f'{FD.NEW_IMAGE_ID}'),
+            'old-data-elsewhere': (('U1',), V.INVALID, 'old: /data is not this scenario\'s fresh data directory'),
+            'new-data-elsewhere': (('U2',), V.INVALID, 'new: /data is not this scenario\'s fresh data directory'),
+            # U1's 0.1.21 receipt is not there when the mock lists the data before 0.1.21 starts.
+            'receipt-gone-before-old': (('U1',), V.INVALID, f'the 0.1.21 receipt {V.RECEIPT_021_EXAMPLE.strip()!r} is not in '
+                                                            'place before 0.1.21 starts'),
+            # U2, U2b: 0.1.21 left no receipt before 0.1.22 starts (in U2b 0.1.22 then starts normally).
+            'old-no-receipt': (('U2', 'U2b'), V.INCONCLUSIVE, '0.1.21 left no receipt file, so the stuck state was not produced'),
+            # docker stop did not end 0.1.21: the manifests' times alone would allow it.
+            'old-ignores-stop': (('U1', 'U2'), V.INCONCLUSIVE, '0.1.21 had not exited after docker stop'),
+        }
+        for mode, (scenarios, verdict, words) in samples.items():
+            for scenario_id in scenarios:
+                with self.subTest(mode, scenario=scenario_id):
+                    obs, r = self.run_u(scenario_id, mode)
+                    self.assertEqual(verdict, r['verdict'], r['reasons'])
+                    self.assertTrue(any(words in x for x in r['reasons']), r['reasons'])
+
+    def test_u1_needs_each_normal_start_write_of_each_version(self):
+        for version, label in (('old', '0.1.21'), ('new', '0.1.22')):
+            for flag, path in (('no-settings-write', 'data/vscode/User/settings.json'), ('no-history-touch', 'data/.zsh_history')):
+                with self.subTest(version, flag=flag):
+                    obs, r = self.run_u('U1', f'{version}-{flag}')
+                    self.assertEqual(V.INCONCLUSIVE, r['verdict'], r['reasons'])
+                    self.assertEqual([f'the manifests do not show {label}\'s normal start writing {path}'], r['reasons'])
+
+    def test_upgrade_preconditions_of_the_setup(self):
+        real_options, real_seed = SP.upgrade_options, SP.seed
+
+        def options_with(version, key, value):
+            def build(ur, old_config, new_config, reset):
+                out = real_options(ur, old_config, new_config, reset)
+                out[version] = {**out[version], key: value}
+                return out
+            return build
+
+        def seed_without(rel):
+            return lambda root, files=SP.SEED_FILES: real_seed(root, {k: v for k, v in files.items() if k != rel})
+        notes = 'data/claude/projects/notes.md'
+        samples = {  # name: (scenario, patch, reasons)
+            "0.1.21's option": ('U2', mock.patch.object(SP, 'upgrade_options', options_with('old', 'reset_pi_state', False)),
+                                ['old: /data/options.json does not have reset_pi_state: true',
+                                 'old: the mock\'s /addons/self/options/config does not have reset_pi_state: true']),
+            "0.1.22's option": ('U2b', mock.patch.object(SP, 'upgrade_options', options_with('new', 'reset_pi_state', True)),
+                                ['new: /data/options.json does not have reset_pi_state: false']),
+            "0.1.22's log level": ('U2', mock.patch.object(SP, 'upgrade_options', options_with('new', 'log_level', 'warning')),
+                                   ['new: /data/options.json has log_level \'warning\': init-woow\'s info lines (done, step 4) '
+                                    'would not be logged']),
+            # Seen on the runner and in the mock's listing: both checks are called.
+            'a pre-seeded file missing': ('U1', mock.patch.object(SP, 'seed', seed_without(notes)),
+                                          [f'pre-seeded file {notes} is not in place before the start',
+                                           f'{notes} is missing from the manifest before the start']),
+        }
+        for name, (scenario_id, patch, reasons) in samples.items():
+            with self.subTest(name), patch:
+                obs, r = self.run_u(scenario_id)
+                self.assertEqual(V.INVALID, r['verdict'], r['reasons'])
+                for reason in reasons:
+                    self.assertIn(reason, r['reasons'])
+
+    def test_one_options_build_for_both_versions(self):
+        calls, real = [], self.ur.build_test_options
+
+        def build(configs, given):
+            calls.append((len(configs), given))
+            return real(configs, given)
+        with mock.patch.object(self.ur, 'build_test_options', build):
+            options = SP.upgrade_options(self.ur, self.old_config, self.config, {'old': True, 'new': False})
+        self.assertEqual([(2, {'reset_pi_state': True})], calls)
+        self.assertEqual((True, False), (options['old']['reset_pi_state'], options['new']['reset_pi_state']))
+        self.assertEqual({k: v for k, v in options['old'].items() if k != 'reset_pi_state'},
+                         {k: v for k, v in options['new'].items() if k != 'reset_pi_state'})
+
+    # --- the released image: a failed pull ------------------------------------
+    def check_old(self, pulled, mode=''):
+        a = argparse.Namespace(old_image=OLD_REF, old_source=str(REPO), old_revision=OLD_REV, old_pull=pulled)
+        import yaml
+        with fake_docker(mode):
+            return SP.check_old(a, yaml)
+
+    def test_a_failed_pull_is_never_used(self):
+        for pulled in ('failure', 'cancelled', 'skipped', ''):
+            with self.subTest(pulled):
+                old, checked = self.check_old(pulled)  # the fake has the image: it is still not used
+                self.assertIsNone(old['image_id'])
+                self.assertEqual([f'the pull of the released image did not succeed (pull step outcome: {pulled or "none"})'],
+                                 checked['problems'])
+        # Without the step's outcome, or after a pull that succeeded, the image itself is checked.
+        for pulled in (None, 'success'):
+            old, checked = self.check_old(pulled, 'old-image-missing')
+            self.assertIsNone(old['image_id'])
+            self.assertTrue(any(p.startswith('cannot check the released image or its source') for p in checked['problems']),
+                            checked['problems'])
+            old, checked = self.check_old(pulled)
+            self.assertEqual(FD.OLD_IMAGE_ID, old['image_id'])
+            self.assertFalse(any('pull' in p for p in checked['problems']), checked['problems'])
+
+    def test_a_failed_pull_still_runs_the_stop_scenarios(self):
+        real = SP.run_scenario
+        fast = lambda spec, ur, uc, config, settings, *rest: real(spec, ur, uc, config, SETTINGS, *rest)  # noqa: E731
+        with fake_docker() as tmp, mock.patch.object(SP, 'run_scenario', fast), mock.patch.dict(os.environ), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            os.environ.pop('GITHUB_STEP_SUMMARY', None)
+            code = SP.main(['run', '--tooling', TOOLING, '--source', str(REPO), '--image', NEW_REF, '--expect-revision', REV,
+                            '--evidence', str(tmp / 'evidence'), '--work', str(tmp / 'work'), '--old-image', OLD_REF,
+                            '--old-source', str(REPO), '--old-revision', OLD_REV, '--old-pull', 'failure'])
+            summary = json.loads((tmp / 'evidence/summary.json').read_text(encoding='utf-8'))
+            released = json.loads((tmp / 'evidence/image-0.1.21.json').read_text(encoding='utf-8'))
+        self.assertEqual(2, code, out.getvalue())  # a harness problem: the job fails
+        self.assertEqual(V.CONTROL_OK, summary['control']['verdict'], summary['control']['reasons'])
+        verdicts = {row['id']: row['verdict'] for row in summary['scenarios']}
+        self.assertEqual({'S1': V.CONFIRMED, 'S2': V.CONFIRMED, 'S3': V.CONFIRMED, 'S1b': V.CONFIRMED, 'S2b': V.CONFIRMED,
+                          'U1': V.NOT_RUN, 'U2': V.NOT_RUN, 'U2b': V.NOT_RUN}, verdicts)
+        pulled = 'the pull of the released image did not succeed (pull step outcome: failure)'
+        self.assertEqual([pulled], released['problems'])
+        for row in summary['scenarios'][5:]:
+            self.assertEqual([f'the released 0.1.21 image or its source cannot be used: {pulled}'], row['reasons'])
+        self.assertIn('::error title=Reset stop path::U1 NOT_RUN; see the summary table', out.getvalue())
 
     def test_u2_a_reused_listing_is_never_a_comparison(self):
         # after_new (the third listing) a copy of after_old: the deletion during the stop would be hidden.

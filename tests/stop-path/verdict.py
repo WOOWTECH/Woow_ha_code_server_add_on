@@ -30,6 +30,12 @@ OPTION_MESSAGE = ('reset_pi_state: the option is on, but the automatic reset is 
 STOP_LINE = ('init-woow: start stopped for review by the reset_pi_state check '
              '(the reset_pi_state message above gives the reason)')
 DONE_LINE = 'init-woow: done'
+# init-woow step 4 (info), logged after the first reset check passed and before the second check
+# (source_strings_problems() fails the run unless the source has it there): a start that stops at the first check
+# never logs it. The path is the config_path option (/share/projects by default).
+WORKSPACE_LINE = re.compile(r'init-woow: workspace directory (.+) ready')
+WORKSPACE_SOURCE = 'bashio::log.info "init-woow: workspace directory ${CONFIG_PATH} ready"'
+RESET_CHECK_CALL = 'check_reset_guard'
 # init-woow's other two stops; neither is expected in any scenario here.
 OTHER_STOP_LINES = ('init-woow: reset option unavailable; start stopped',
                     'init-woow: unexpected reset state; start stopped')
@@ -162,6 +168,7 @@ def analyze_log(text):
         'lines': lines,
         'stop_line': has_line(lines, STOP_LINE),
         'done_line': has_line(lines, DONE_LINE),
+        'workspace_line': any(WORKSPACE_LINE.fullmatch(message(line)) for line in lines),
         'other_stop_lines': [s for s in OTHER_STOP_LINES if has_line(lines, s)],
         'reset_messages': [m for m in ([OPTION_MESSAGE] + [line for line in lines if line.startswith('reset_pi_state: ')])
                            if has_line(lines, m)],
@@ -185,6 +192,14 @@ def source_strings_problems(init_woow, helper, code_server_run=None):
     for text in (f'bashio::log.error "{STOP_LINE}"', f'bashio::log.info "{DONE_LINE}"'):
         if text not in init_woow:
             problems.append(f'init-woow no longer has {text!r}')
+    # The step-4 line's absence shows a stop at the first check only while it is logged once, after the first
+    # check_reset_guard call and before the second.
+    lines = [line.strip() for line in init_woow.splitlines()]
+    calls = [i for i, line in enumerate(lines) if line == RESET_CHECK_CALL]
+    at = [i for i, line in enumerate(lines) if line == WORKSPACE_SOURCE]
+    if len(at) != 1 or len(calls) < 2 or not calls[0] < at[0] < calls[1]:
+        problems.append(f'init-woow no longer logs {WORKSPACE_SOURCE!r} once, between its first and second '
+                        f'{RESET_CHECK_CALL} call (the stop scenarios read its absence as a stop at the first check)')
     if 'receipt=${WOOW_RESET_RECEIPT:-' + DEFAULT_RECEIPT + '}' not in helper:
         problems.append('woow-reset-pi-state no longer reads the receipt path from WOOW_RESET_RECEIPT (S3 needs it)')
     if code_server_run is not None and f"bashio::log.info '{CODE_SERVER_STARTING}'" not in code_server_run:
@@ -279,6 +294,9 @@ def control_verdict(obs):
         problems.append(f'the watchdog check did not pass: {obs.get("detail") or "not run"}')
     if not log['done_line']:
         problems.append(f'{DONE_LINE!r} is not in the control log')
+    if not log['workspace_line']:
+        problems.append('init-woow\'s step-4 line ("init-woow: workspace directory ... ready") is not in the control log, so '
+                        'its absence from a stop scenario\'s log would not show a stop at the first check')
     if log['stop_line'] or log['other_stop_lines'] or log['reset_messages']:
         problems.append('a reset stop message is in the control log')
     if not log['code_server_markers']:
@@ -296,6 +314,7 @@ def control_verdict(obs):
         'verdict': CONTROL_BROKEN if problems else CONTROL_OK,
         'reasons': problems,
         'done_line': log['done_line'],
+        'workspace_line': log['workspace_line'],
         'code_server_markers': log['code_server_markers'],
         'dependents_started': [s for s in DEPENDENTS if s in log['s6_started']],
         'independents_started': [s for s in INDEPENDENTS if s in log['s6_started']],
@@ -396,13 +415,15 @@ def scenario_verdict(spec, obs, control):
     """CONFIRMED, PARTIAL, CONTRADICTED or REFUTED for one stop scenario (or a harness verdict), with the reasons and
     the facts.
 
-    CONFIRMED     the expected reset_pi_state message and init-woow's stop line are logged, 'init-woow: done' is
-                  not, the watchdog never answered, no code-server marker is logged, no dependent started, none of the
-                  paths written after the stop point exists, the receipt is as it was, the pre-seeded data (S1b, S2b)
-                  is as it was, and the container exited.
+    CONFIRMED     the expected reset_pi_state message and init-woow's stop line are logged, neither 'init-woow: done'
+                  nor init-woow's step-4 line is (it stopped at the first check), the watchdog never answered, no
+                  code-server marker is logged, no dependent started, none of the paths written after the stop point
+                  exists, the receipt is as it was, the pre-seeded data (S1b, S2b) is as it was, and the container
+                  exited.
     PARTIAL       code-server did not come up, init-woow did not finish and nothing was written after the stop
                   point, but the container kept running or a stop line is missing. A warning, not a confirmation.
-    CONTRADICTED  code-server did not come up, but the documented stop does not hold: a dependent of init-woow
+    CONTRADICTED  code-server did not come up, but the documented stop does not hold: init-woow logged its step-4
+                  line (it passed the first reset check and stopped at a later one), a dependent of init-woow
                   started, a path written only after the stop point exists, or something was written inside the
                   pre-seeded data (an entry added, one created and removed again, or only an entry's ctime changed).
                   Fails the job.
@@ -438,6 +459,7 @@ def scenario_verdict(spec, obs, control):
         'trigger_line': has_line(log['lines'], spec['trigger']),
         'stop_line': log['stop_line'],
         'done_line': log['done_line'],
+        'workspace_line': log['workspace_line'],
         'other_stop_lines': log['other_stop_lines'],
         'watchdog_answered': bool(watchdog.get('answered')),
         'watchdog_first_answer_s': watchdog.get('first_answer_s'),
@@ -476,6 +498,10 @@ def scenario_verdict(spec, obs, control):
     if seeded.get('changed'):
         refuted.append(f'{name} changed: ' + '; '.join(f'{p} ({", ".join(k)})' for p, k in seeded['changed'].items()))
     contradicted = []
+    if facts['workspace_line']:
+        # On data that already has the workspace (U2, U2b) step 4 writes nothing, so only the log shows the stage.
+        contradicted.append('init-woow logged its step-4 line ("init-woow: workspace directory ... ready"): the start '
+                            'passed the first reset check and did not stop there')
     if facts['dependents_started']:
         contradicted.append('dependents of init-woow started: ' + ', '.join(facts['dependents_started']))
     if facts['footprints_present']:
@@ -574,15 +600,18 @@ def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
     INCONCLUSIVE  comes before any product verdict, because the scenario did not test what it claims: a later
                   manifest is missing or incomplete, or its own times do not bracket the runs; 0.1.21 did not start
                   under the mock, or did not log exactly the reset line its released code logs on this path, or not
-                  'init-woow: done'; U1: the manifests do not show a normal start's own writes (NORMAL_START_WRITES)
-                  across each start; U2, U2b: 0.1.21 did not reach its options save or the mock did not reject it,
-                  0.1.21 left no receipt in its own format, or it did not delete the pre-seeded files (the positive
-                  control: the released reset deletes them).
+                  'init-woow: done', or it had not exited after docker stop (before 0.1.22 started); U1: the
+                  manifests do not show each of a normal start's own writes (NORMAL_START_WRITES) across each start;
+                  U2, U2b: 0.1.21 did not reach its options save or the mock did not reject it, 0.1.21 left no
+                  receipt in its own format, or it did not delete the pre-seeded files (the positive control: the
+                  released reset deletes them).
     U1            CONFIRMED when 0.1.21 removed the receipt, every pre-seeded file is the same file in every key after
                   both starts and every pre-seeded directory the same directory, there is no receipt after 0.1.22,
                   and 0.1.22 started as S0 does (control_verdict); REFUTED otherwise.
     U2, U2b       0.1.22's run judged as a pre-seeded stop scenario (scenario_verdict) on the data 0.1.21 left: the
-                  whole data root and /share compared key by key, the receipt included.
+                  whole data root and /share compared key by key, the receipt included. 0.1.21 already made the
+                  workspace, so step 4 writes nothing here: that 0.1.22 stopped at the first check, not the second,
+                  is shown by its log (no step-4 line), which scenario_verdict requires.
     """
     if obs.get('error'):
         return _result(ERROR, [f'driver error: {obs["error"]}'], {})
@@ -619,6 +648,9 @@ def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
                  'seed_dir_changes': {}, 'seed_survivors': [], 'normal_start_writes': []}
     if not old.get('started'):
         doubts.append(f'0.1.21 did not start under the mock ({old.get("detail") or "not run"})')
+    if not (old.get('container') or {}).get('exited'):
+        # The times alone allow it (a container that still runs is bracketed by its StartedAt only).
+        doubts.append('0.1.21 had not exited after docker stop, before 0.1.22 started: both may have run on the data')
     if not old_log['done_line']:
         doubts.append(f'0.1.21 did not log {DONE_LINE!r}')
     if reset_lines != [expected]:
@@ -733,7 +765,7 @@ def preseed_cell(seeded):
 def summary_table(control, rows, window):
     """Markdown lines: the control, then one row per scenario."""
     yn = lambda b: 'yes' if b else 'no'
-    out = ['| scenario | verdict | reset message / stop line / no done | watchdog or code-server | container | '
+    out = ['| scenario | verdict | reset message / stop line / no done / no step-4 line | watchdog or code-server | container | '
            'dependents started | other services started | later paths / receipt | pre-seeded data |',
            '|---|---|---|---|---|---|---|---|---|']
     c = control
@@ -754,7 +786,8 @@ def summary_table(control, rows, window):
                      else f'still running after {f.get("observed_s") or f["window_s"]} s')
         up = 'no' if not (f['watchdog_answered'] or f['code_server_markers']) else 'YES'
         out.append(f'| {row["id"]} {row["title"]} | {row["verdict"]} | {yn(f["trigger_line"])} / {yn(f["stop_line"])} / '
-                   f'{yn(not f["done_line"])} | {up} | {container} | {", ".join(f["dependents_started"]) or "none"} | '
+                   f'{yn(not f["done_line"])} / {yn(not f.get("workspace_line"))} | {up} | {container} | '
+                   f'{", ".join(f["dependents_started"]) or "none"} | '
                    f'{", ".join(f["independents_started"]) or "none"} | '
                    f'{", ".join(f["footprints_present"]) or "none"} / {f["receipt_change"] or "unchanged"} | '
                    f'{preseed_cell(f.get("preseed"))} |')
@@ -790,8 +823,9 @@ def upgrade_table(rows):
                 yn = lambda b: 'yes' if b else 'no'
                 container = (f'exited {n["exit_code"]} after {n.get("runtime_s") or n.get("exited_after_s")} s' if n.get('exited')
                              else f'still running after {n.get("observed_s") or n.get("window_s")} s')
-                new_cell = (f'reset message / stop line / no done: {yn(n["trigger_line"])} / {yn(n["stop_line"])} / '
-                            f'{yn(not n["done_line"])}; {container}')
+                new_cell = (f'reset message / stop line / no done / no step-4 line (stopped at the first check): '
+                            f'{yn(n["trigger_line"])} / {yn(n["stop_line"])} / {yn(not n["done_line"])} / '
+                            f'{yn(not n.get("workspace_line"))}; {container}')
                 across = f'{preseed_cell(n.get("preseed"))}; receipt {n.get("receipt_change") or "unchanged"}'
             else:
                 new_cell, across = 'not judged', 'not compared'
@@ -806,5 +840,7 @@ def upgrade_table(rows):
                    f'{new_cell} | {across} |')
     out.append('')
     out.append('Each upgrade scenario runs the released 0.1.21 image (pinned by digest) and then this run\'s image on the '
-               'same data directories; the manifests cover the whole data root and /share.')
+               'same data directories; the manifests cover the whole data root and /share. In U2 and U2b 0.1.21 already '
+               'made the workspace, so step 4 would write nothing: the stop at the first check is shown by the log '
+               '(no step-4 line).')
     return out

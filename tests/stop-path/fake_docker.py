@@ -20,9 +20,15 @@ FAKE_OLD_ROOTFS (the files each image holds), FAKE_REVISION and FAKE_OLD_REVISIO
 FAKE_OLD_IMAGE (the released image's reference, REF@sha256:...).
 Flags: new-deletes, new-changes, new-adds (0.1.22 deletes, rewrites or adds a file in /data/pi-agent while it
 stops), new-touches (chmods /data/pi-agent to its own mode: only its ctime changes), new-touches-receipt (sets the
-receipt's times), new-starts (0.1.22 ignores the trigger and starts), old-keeps-receipt (0.1.21 leaves the receipt
-with the option off), old-keeps-seed (0.1.21's reset deletes nothing), old-save-accepted (the options save is
-answered 200).
+receipt's times), new-starts (0.1.22 ignores the trigger and starts), new-stops-late (0.1.22 passes the first check,
+runs step 4 and stops at the second), old-keeps-receipt (0.1.21 leaves the receipt with the option off),
+old-keeps-seed (0.1.21's reset deletes nothing), old-save-accepted (the options save is answered 200),
+old-no-receipt (0.1.21's reset writes no receipt), old-ignores-stop (docker stop leaves 0.1.21 running).
+Per version (old- or new-): -other-image (docker inspect shows the container running another image),
+-data-elsewhere (docker inspect shows /data mounted from another directory), -no-settings-write (a normal start does
+not replace /data/vscode/User/settings.json), -no-history-touch (it does not touch /data/.zsh_history).
+The environment: old-image-missing (docker image inspect of the released image fails, as after a failed pull),
+receipt-gone-before-old (the receipt the driver wrote for 0.1.21 is gone when the mock first lists the data).
 """
 import hashlib
 import json
@@ -59,7 +65,8 @@ def bashio(level, text):
     return f'\x1b[{31 if level == "ERROR" else 32}m[13:50:01] {level}: {text}\x1b[0m'
 
 
-UP = [bashio('INFO', V.DONE_LINE), 's6-rc: info: service init-woow successfully started'] + [
+WORKSPACE = bashio('INFO', 'init-woow: workspace directory /share/projects ready')  # init-woow step 4
+UP = [WORKSPACE, bashio('INFO', V.DONE_LINE), 's6-rc: info: service init-woow successfully started'] + [
     x for s in DEPENDENTS for x in (f's6-rc: info: service {s}: starting', f's6-rc: info: service {s} successfully started')] + [
     's6-rc: info: service code-server: starting', bashio('INFO', V.CODE_SERVER_STARTING),
     's6-rc: info: service code-server successfully started', '[2026-12-11T13:50:03.000Z] info  HTTP server listening on http://0.0.0.0:1337/']
@@ -100,8 +107,17 @@ def log_requests(s, lines):
             f.write(''.join(line + '\n' for line in lines))
 
 
-def normal_start(root):
-    """What a normal start writes after the first reset check (module docstring)."""
+def step4(root):
+    """init-woow step 4: the workspace and its task, unless they exist."""
+    tasks = root / 'share/projects/.vscode/tasks.json'
+    if not tasks.exists():
+        tasks.parent.mkdir(parents=True, exist_ok=True)
+        tasks.write_text('{"version": "2.0.0"}\n')
+
+
+def normal_start(root, version):
+    """What a normal start of `version` ('old' or 'new') writes after the first reset check (module docstring)."""
+    step4(root)
     data, pa = root / 'data', root / 'data/pi-agent'
     for d in ('home/.pi/agent', 'sessions', 'skills', 'npm-global/bin', 'claude', 'codex'):
         (pa / d).mkdir(parents=True, exist_ok=True)
@@ -122,17 +138,15 @@ def normal_start(root):
     os.chmod(pa / 'claude', 0o700)
     user = data / 'vscode/User'
     user.mkdir(parents=True, exist_ok=True)
-    (user / 'settings.json.tmp').write_text('{"merged": %d}\n' % time.time_ns())
-    os.replace(user / 'settings.json.tmp', user / 'settings.json')  # jq, then mv: a new file each start
+    if f'{version}-no-settings-write' not in MODE:
+        (user / 'settings.json.tmp').write_text('{"merged": %d}\n' % time.time_ns())
+        os.replace(user / 'settings.json.tmp', user / 'settings.json')  # jq, then mv: a new file each start
     (data / 'vscode/extensions').mkdir(parents=True, exist_ok=True)
-    tasks = root / 'share/projects/.vscode/tasks.json'
-    if not tasks.exists():
-        tasks.parent.mkdir(parents=True, exist_ok=True)
-        tasks.write_text('{"version": "2.0.0"}\n')
     for d in ('claude', 'git', '.ssh'):
         (data / d).mkdir(exist_ok=True)
     (data / 'git/.gitconfig').touch()
-    (data / '.zsh_history').touch()  # init-user: `touch` at every start
+    if f'{version}-no-history-touch' not in MODE:
+        (data / '.zsh_history').touch()  # init-user: `touch` at every start
 
 
 def stop_writes(data):
@@ -164,10 +178,14 @@ def start_new(s, c):
     else:
         trigger = None
     if trigger and 'new-starts' not in MODE:
+        late = []
+        if 'new-stops-late' in MODE:  # the first check passes, step 4 runs, the second check stops
+            step4(root)
+            late = [WORKSPACE]
         stop_writes(data)
-        c.update(kind='exit', exit_code=1, finished_ns=c['started_ns'] + 500_000_000, lines=BASE + [trigger] + STOPPED)
+        c.update(kind='exit', exit_code=1, finished_ns=c['started_ns'] + 500_000_000, lines=BASE + late + [trigger] + STOPPED)
     else:
-        normal_start(root)
+        normal_start(root, 'new')
         c.update(kind='up', lines=BASE + UP)
 
 
@@ -187,10 +205,11 @@ def start_old(s, c):
         if 'old-keeps-seed' not in MODE:
             shutil.rmtree(data / 'pi-agent', ignore_errors=True)
             shutil.rmtree(data / 'claude', ignore_errors=True)
-        receipt.write_text(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()) + '\n')
+        if 'old-no-receipt' not in MODE:
+            receipt.write_text(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()) + '\n')
         log_requests(s, ['GET /addons/self/info 200', f'POST /addons/self/options {200 if "old-save-accepted" in MODE else 404}'])
         line = bashio('ERROR', V.OLD_REVERT_FAILED_LINE)
-    normal_start(root)
+    normal_start(root, 'old')
     c.update(kind='up', lines=BASE + ([line] if line else []) + UP)
 
 
@@ -261,6 +280,8 @@ def exec_(s, args):
             return 0
         if cmd[:2] == ['python', '-']:
             host = c['mounts']['/upgrade-data']
+            if 'receipt-gone-before-old' in MODE and not any(x.get('addon') for x in s['containers'].values()):
+                pathlib.Path(host, 'data/.woow-reset-pi-state').unlink(missing_ok=True)
             r = subprocess.run([sys.executable, '-I', '-', host, *cmd[3:]], input=sys.stdin.read(), capture_output=True, text=True)
             sys.stdout.write(r.stdout.replace(json.dumps(host)[1:-1], '/upgrade-data'))
             sys.stderr.write(r.stderr)
@@ -282,6 +303,9 @@ def exec_(s, args):
 def main(args):
     s = load()
     if args[:2] == ['image', 'inspect']:
+        if args[2] == OLD_IMAGE and 'old-image-missing' in MODE:
+            print(f'Error response from daemon: No such image: {args[2]}', file=sys.stderr)
+            return 1
         print(json.dumps([image_info(args[2])]))
         return 0
     if args[:1] == ['network']:
@@ -310,9 +334,15 @@ def main(args):
             print(json.dumps(state_of(s['containers'][args[3]])) + ' 0')
             return 0
         c = s['containers'][args[1]]
-        print(json.dumps([{'Name': '/' + c['name'], 'Image': OLD_IMAGE_ID if c.get('old') else NEW_IMAGE_ID, 'State': state_of(c),
+        version = 'old' if c.get('old') else 'new'
+        image_id = OLD_IMAGE_ID if c.get('old') else NEW_IMAGE_ID
+        if c.get('addon') and f'{version}-other-image' in MODE:
+            image_id = 'sha256:' + 'c' * 64
+        mounts = {dst: src + '-elsewhere' if c.get('addon') and dst == '/data' and f'{version}-data-elsewhere' in MODE else src
+                  for dst, src in c['mounts'].items()}
+        print(json.dumps([{'Name': '/' + c['name'], 'Image': image_id, 'State': state_of(c),
                            'Config': {'Env': c['env']}, 'HostConfig': {'RestartPolicy': {'Name': 'no'}},
-                           'Mounts': [{'Source': src, 'Destination': dst, 'RW': True} for dst, src in c['mounts'].items()]}]))
+                           'Mounts': [{'Source': src, 'Destination': dst, 'RW': True} for dst, src in mounts.items()]}]))
         return 0
     if args[:1] == ['logs']:
         c = s['containers'][args[-1]]
@@ -320,7 +350,7 @@ def main(args):
         return 0
     if args[:1] == ['stop']:
         c = s['containers'][args[-1]]
-        if running(c):
+        if running(c) and not (c.get('old') and 'old-ignores-stop' in MODE):
             c['stopped_ns'] = time.time_ns()
         save(s)
         print(args[-1])

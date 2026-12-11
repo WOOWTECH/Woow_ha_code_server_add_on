@@ -33,8 +33,13 @@ them. The data root is pre-seeded (SEED_DIRS, UPGRADE_SEED_FILES); the mock list
   U2  stuck: the option on and no receipt. 0.1.21 deletes the pre-seeded trees, writes its receipt and fails
       to save the options (the Store's mock does not mock POST /addons/self/options and answers 404; the
       0.1.21 helper treats every status but 200 alike), so the receipt stays. Then 0.1.22 with the option
-      still on must stop at the first check and leave everything as 0.1.21 left it.
+      still on must stop at the first check and leave everything as 0.1.21 left it. 0.1.21 already made the
+      workspace, so step 4 would write nothing: that the stop is at the first check, not the second, is read from
+      the log (no step-4 line; the control S0 must log it, and the source must log it between the two checks).
   U2b as U2, then 0.1.22 with the option turned off: it must stop on the receipt the same way.
+
+The released image is used only when its pull succeeded (--old-pull, the pull step's outcome) and it passes
+check_old_image(); otherwise U1, U2 and U2b are NOT_RUN (a harness problem, exit 2) and S0-S3, S1b and S2b still run.
 
 Each scenario gets a new UpgradeTestEnv. The stop scenarios are watched from docker run until the container
 exits or a window derived from S0's cold start ends; the watchdog is probed from the mock about every second.
@@ -43,7 +48,8 @@ the pre-seeded data) goes to --evidence. Exit: 0 confirmed or partial, 1 refuted
 problem, 3 environment broken.
 
   stop_path.py run --tooling DIR --source DIR --image REF --expect-revision SHA --evidence DIR --work DIR
-                  --old-image REF@DIGEST --old-source DIR --old-revision SHA [--sbom FILE --archive-manifest FILE]
+                  --old-image REF@DIGEST --old-source DIR --old-revision SHA [--old-pull OUTCOME]
+                  [--sbom FILE --archive-manifest FILE]
   stop_path.py selfcheck --evidence DIR
 """
 from __future__ import annotations
@@ -113,6 +119,8 @@ UPGRADE_EVIDENCE = 'manifests.json'
 PHASE_EVIDENCE = ('addon.log', 'inspect.json', 'data-listing.json', 'docker-run-args.json')
 # Per-call limits (seconds) of the docker commands this driver runs itself; the Store's calls keep their own.
 TIMEOUT = {'inspect': 60, 'image': 180, 'exec': 30, 'logs': 120, 'listing': 180, 'stop': 180}
+# The log_level values at which bashio logs an info line.
+INFO_LEVELS = ('trace', 'debug', 'info')
 IN_IMAGE = {  # source file -> path in the image
     'rootfs/etc/s6-overlay/scripts/init-woow': '/etc/s6-overlay/scripts/init-woow',
     'rootfs/usr/local/bin/woow-reset-pi-state': '/usr/local/bin/woow-reset-pi-state',
@@ -501,11 +509,17 @@ def prepare(spec, ur, env, config, image):
 
 
 def options_problems(want, data_dir, state_dir):
-    """Why /data/options.json or the mock's options do not have reset_pi_state `want` (empty when both have it)."""
+    """Why /data/options.json or the mock's options do not have reset_pi_state `want`, or the add-on would not log
+    its info lines (empty when neither): 'init-woow: done' and init-woow's step-4 line are info, and the verdicts read
+    their absence."""
     problems = []
     try:
-        if json.loads((data_dir / 'options.json').read_text(encoding='utf-8')).get('reset_pi_state') is not want:
+        options = json.loads((data_dir / 'options.json').read_text(encoding='utf-8'))
+        if options.get('reset_pi_state') is not want:
             problems.append(f'/data/options.json does not have reset_pi_state: {str(want).lower()}')
+        if (options.get('log_level') or 'info') not in INFO_LEVELS:  # init-woow: bashio::config 'log_level' 'info'
+            problems.append(f'/data/options.json has log_level {options.get("log_level")!r}: init-woow\'s info lines '
+                            '(done, step 4) would not be logged')
         if (json.loads((state_dir / 'addon.json').read_text(encoding='utf-8')).get('options') or {}).get('reset_pi_state') is not want:
             problems.append(f'the mock\'s /addons/self/options/config does not have reset_pi_state: {str(want).lower()}')
     except (OSError, ValueError) as e:
@@ -656,11 +670,15 @@ def upgrade_manifest_problems(spec, before):
 
 
 def upgrade_options(ur, old_config, new_config, reset):
-    """Each version's /data/options.json as the upgrade test builds them (config.yaml defaults of both versions, with
-    reset_pi_state `reset` laid over them): [0.1.21's, this run's]."""
-    given = {'reset_pi_state': reset}
-    ur.check_test_options(given, [old_config, new_config])
-    return ur.build_test_options([old_config, new_config], given)[0]
+    """{'old': 0.1.21's /data/options.json, 'new': this run's}, built as the upgrade test builds them: one
+    build_test_options call for both versions (each one's config.yaml defaults with 0.1.21's reset_pi_state laid over
+    them, so a generated password would be the same value in both, as an update keeps it), then this run's
+    reset_pi_state as the user leaves it or sets it before the update (U2b turns it off). `reset`: {'old': bool,
+    'new': bool}."""
+    ur.check_test_options({'reset_pi_state': reset['old']}, [old_config, new_config])
+    ur.check_test_options({'reset_pi_state': reset['new']}, [new_config])
+    (old, new), _ = ur.build_test_options([old_config, new_config], {'reset_pi_state': reset['old']})
+    return {'old': old, 'new': {**new, 'reset_pi_state': reset['new']}}
 
 
 def stop_container(name, config):
@@ -688,12 +706,11 @@ def run_upgrade_scenario(spec, ur, uc, old, new, settings, hooks, work, sdir, wi
         if spec.get('receipt_021'):
             (data_dir / '.woow-reset-pi-state').write_text(V.RECEIPT_021_EXAMPLE, encoding='utf-8')
             os.chmod(data_dir / '.woow-reset-pi-state', 0o644)
-        options = {p: upgrade_options(ur, old['config'], new['config'], spec['options'][p]) for p in ('old', 'new')}
+        options = upgrade_options(ur, old['config'], new['config'], spec['options'])
         for phase, side, before in (('old', old, 'before_old'), ('new', new, 'after_old')):
             pdir = sdir / phase
             pdir.mkdir()
-            argv, name = captured_run_args(ur, env, side['image'], side['config'], options[phase][0 if phase == 'old' else 1],
-                                           phase)
+            argv, name = captured_run_args(ur, env, side['image'], side['config'], options[phase], phase)
             write_json(pdir / 'docker-run-args.json', masked(argv, token))
             obs['precondition_errors'] += [f'{phase}: {x}' for x in options_problems(spec['options'][phase], data_dir, env.state)]
             if phase == 'old':
@@ -826,9 +843,14 @@ def result_record(spec, obs, verdict_or_control):
 
 def check_old(a, yaml):
     """The released version the upgrade scenarios start with ({image, image_id, config}), and why it cannot be used
-    (written to image-0.1.21.json)."""
+    (written to image-0.1.21.json). A pull that did not succeed (a.old_pull, the pull step's outcome, when given) is
+    a problem before anything is inspected: an image docker happens to have is never used instead."""
     old_source = pathlib.Path(a.old_source)
     old = {'image': a.old_image, 'image_id': None, 'config': {}}
+    pulled = getattr(a, 'old_pull', None)
+    if pulled is not None and pulled != 'success':
+        return old, {'image': a.old_image, 'pull': pulled, 'strings': [],
+                     'problems': [f'the pull of the released image did not succeed (pull step outcome: {pulled or "none"})']}
     try:
         old['config'] = yaml.safe_load((old_source / 'config.yaml').read_text(encoding='utf-8')) or {}
         checked = check_old_image(a.old_image, old_source, a.old_revision, old['config'])
@@ -1045,6 +1067,8 @@ def main(argv=None):
     r.add_argument('--old-image', required=True, help=f'the released {OLD_VERSION} image, pulled by digest (REF@sha256:...)')
     r.add_argument('--old-source', required=True, help=f'this repository checked out at the released {OLD_VERSION} commit')
     r.add_argument('--old-revision', required=True, help='that commit (the released image\'s revision label)')
+    r.add_argument('--old-pull', help='the outcome of the step that pulled --old-image (success, failure, ...): '
+                   'anything but success leaves the upgrade scenarios NOT_RUN')
     s = sub.add_parser('selfcheck')
     s.add_argument('--evidence', required=True)
     a = p.parse_args(argv)

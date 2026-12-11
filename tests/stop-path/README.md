@@ -14,7 +14,7 @@ captured from `UpgradeTestEnv.start()`, not rewritten; only S3 adds one `-e`.
 | scenario | before the start | expected |
 |---|---|---|
 | S0 control | no receipt, `reset_pi_state: false` | starts as the upgrade test judges it (watchdog `/healthz`, then 60 s up); if not, the environment is broken and no other scenario runs |
-| S1 | `/data/.woow-reset-pi-state` present | the helper's receipt message and init-woow's stop line are logged, `init-woow: done` is not; code-server never starts; the container exits |
+| S1 | `/data/.woow-reset-pi-state` present | the helper's receipt message and init-woow's stop line are logged, neither `init-woow: done` nor init-woow's step-4 line is (it stops at the first check); code-server never starts; the container exits |
 | S2 | `reset_pi_state: true` in `/data/options.json` and the mock | the same, with the helper's option message |
 | S3 | `/data/not-a-dir` is a regular file, `WOOW_RESET_RECEIPT=/data/not-a-dir/receipt` | the same, with the receipt message for that path (the lookup fails with ENOTDIR) |
 | S1b | as S1, plus pre-seeded `/data/pi-agent` and `/data/claude` | the same stop as S1, and the pre-seeded data is exactly as it was |
@@ -56,9 +56,12 @@ version's own `config.yaml`, options built from both, the container names
 `-old` and `-new`, and `docker stop` with the version's timeout between them.
 The job checks out the v0.1.21 commit (`1ff96e6`); the driver checks the
 image's revision and version labels, the digest it was pulled by, and that its
-`init-woow` and `woow-reset-pi-state` are that commit's. If any of this fails,
-the upgrade scenarios do not run (NOT_RUN, a harness problem); S0-S3, S1b and
-S2b still run.
+`init-woow` and `woow-reset-pi-state` are that commit's. The pull step may fail
+without stopping the job (`continue-on-error`); its outcome is passed to the
+driver (`--old-pull`), and a pull that did not succeed is a problem before
+anything is inspected, so an image docker happens to have is never used. If
+any of this fails, the upgrade scenarios do not run (NOT_RUN, a harness
+problem, so the job fails); S0-S3, S1b and S2b still run.
 
 Each starts on a fresh data root with the same pre-seeded trees as S1b and
 S2b, except that `/data/pi-agent/settings.json` has a `tuiMode` key: pi-seed
@@ -71,8 +74,13 @@ run's `docker run`), and after this run's version exited or was stopped
 | scenario | before 0.1.21 starts | 0.1.21 | then this run's image |
 |---|---|---|---|
 | U1 the update procedure | a 0.1.21 receipt (`2026-12-12T01:02:03Z` and a newline), option off | starts once (watchdog, then 60 s up), must log `reset_pi_state is off; removed the receipt of the last reset`, remove the receipt and keep every pre-seeded file; then stopped | option off: must start normally (as S0 is judged) and keep every pre-seeded file; no receipt afterwards |
-| U2 stuck, option on | option on, no receipt | the real reset: must delete both trees, write its own receipt, fail to save the options and log `... could NOT turn the option off ...`, then start; then stopped | option still on: must stop at the first check with the option message; the whole data root and `/share` exactly as 0.1.21 left them, the receipt included |
+| U2 stuck, option on | option on, no receipt | the real reset: must delete both trees, write its own receipt, fail to save the options and log `... could NOT turn the option off ...`, then start; then stopped | option still on: must stop at the first check with the option message (its log has no step-4 line); the whole data root and `/share` exactly as 0.1.21 left them, the receipt included |
 | U2b stuck, option off | as U2 | as U2 | option turned off: must stop at the first check with the receipt message, the same way |
+
+The options of both versions come from one `build_test_options` call, as the
+upgrade test builds them (so a generated password would be the same in both);
+this run's `reset_pi_state` is then set as the user leaves it (U2) or turns it
+off (U2b) before the update.
 
 How the receipt is produced: the Store's mock does not mock
 `POST /addons/self/options`, so it answers 404. The 0.1.21 helper treats every
@@ -96,11 +104,27 @@ nothing and U1 is INCONCLUSIVE.
 What counts in U2 and U2b. This run's start is judged as a pre-seeded stop
 scenario, on the whole data root and `/share` as 0.1.21 left them: any entry
 deleted or changed is REFUTED, any entry added, or written with only its ctime
-changed, is CONTRADICTED. The 0.1.21 part is the positive control: if 0.1.21
-did not delete the pre-seeded files, did not leave a receipt in its own format
+changed, is CONTRADICTED. 0.1.21 already made the workspace
+(`/share/projects` and its `tasks.json`), so init-woow step 4 would write
+nothing here and the listings alone cannot tell a stop at the first check from
+one at the second (after step 4, before pi-seed). The log does: step 4 logs
+`init-woow: workspace directory <path> ready` (info) after the first check
+passed, so a stop scenario whose log has that line is CONTRADICTED. The check
+is reliable because the run fails unless the source logs that line once,
+between the first and the second `check_reset_guard` call; S0 must log it (so
+info lines reach the log); and every scenario's options must have a
+`log_level` that logs info lines (otherwise the scenario is INVALID, or S0
+fails). In S1-S3, S1b and S2b on fresh data a stop after step 4 also shows as
+the later path `share/projects`.
+The 0.1.21 part is the positive control: if 0.1.21 did not delete the
+pre-seeded files, did not leave a receipt in its own format
 (`date -u +%Y-%m-%dT%H:%M:%SZ` and a newline, read through the mock), did not
 log its line, or its options save was not rejected, the scenario did not test
 what it claims and is INCONCLUSIVE.
+
+In every upgrade scenario 0.1.21 must have exited after `docker stop` before
+this run's version starts (otherwise INCONCLUSIVE), and U1 needs each of the
+two normal-start writes across each start, not only one of them.
 
 Each scenario gets a fresh data root. The stop scenarios are watched from
 `docker run` until the container exits, or for a window of three times S0's
@@ -113,7 +137,8 @@ Verdicts (`verdict.py`; log lines are matched whole against the strings in
 longer contains them):
 
 - **CONFIRMED**: stopped as documented. The messages are logged, there is no
-  `done` line, no watchdog answer and no code-server marker that S0 showed. No
+  `done` line and no step-4 line (stopped at the first check), no watchdog
+  answer and no code-server marker that S0 showed. No
   dependent of init-woow (init-code-server, init-user, code-server,
   woow-connectors) started, none of the paths written after the first check
   exists, the receipt is as it was, the pre-seeded data is as it was, and the
@@ -123,10 +148,12 @@ longer contains them):
   (the reset message or init-woow's stop line) is missing. Reported as a
   warning; the job stays green, so a green job alone is not a confirmation.
 - **CONTRADICTED**: code-server stayed down, but the documented stop does not
-  hold: a dependent of init-woow started (s6 does not start dependents of a
-  failed oneshot), a path written only after the stop point exists, or
-  something was written inside the pre-seeded data (an entry added, one
-  created and removed again, or one whose ctime alone changed). The job fails.
+  hold: init-woow logged its step-4 line (it passed the first check and
+  stopped at a later one), a dependent of init-woow started (s6 does not start
+  dependents of a failed oneshot), a path written only after the stop point
+  exists, or something was written inside the pre-seeded data (an entry added,
+  one created and removed again, or one whose ctime alone changed). The job
+  fails.
 - **REFUTED**: the watchdog answered, code-server started, init-woow logged
   `done`, the receipt changed, or a pre-seeded file or directory was deleted
   or changed. The job fails.
@@ -134,14 +161,14 @@ longer contains them):
   what it claims (setup differs, the stop path or the S3 override was not
   observed, the pre-seeded data was not listed completely or its listings'
   times do not bracket the run, an upgrade scenario's 0.1.21 part did not go
-  as the released code goes, the released image could not be used, or the
-  driver failed). The job fails; these are not product verdicts.
+  as the released code goes, the released image could not be pulled or used,
+  or the driver failed). The job fails; these are not product verdicts.
 
 Upgrade scenarios: U1 is CONFIRMED or REFUTED (0.1.21 left the receipt or
 changed pre-seeded data, or this run's image did not start normally, changed or
 deleted a pre-seeded file, or left a receipt). U2 and U2b take the stop scenarios'
-verdicts for this run's start. A doubt about the setup, the listings or the
-0.1.21 part comes first: INCONCLUSIVE.
+verdicts for this run's start, the step-4 line included. A doubt about the
+setup, the listings or the 0.1.21 part comes first: INCONCLUSIVE.
 
 Exit codes of `stop_path.py run`: 0 confirmed or partial, 1 refuted or
 contradicted, 2 harness problem (including an image that is not this run's
@@ -169,6 +196,11 @@ listing script on real files. With `STOP_PATH_TOOLING` (the Store's
 `.addon-sync` at the pinned commit) the setup tests and `test_driver_glue.py`
 also run: the driver's scenario functions with the Store's `UpgradeTestEnv`
 and a fake `docker` (`fake_docker.py`, first on `PATH`; no container runs),
-including a driver that reuses its first listing as the second.
+including a driver that reuses its first listing as the second, a 0.1.22 that
+stops at the second check, each of the upgrade driver's precondition checks
+(another image ID, `/data` mounted elsewhere, a wrong option or log level, the
+seed or the 0.1.21 receipt not in place, 0.1.21 leaving no receipt or still
+running), and a failed pull of the released image (the stop scenarios run, the
+upgrade scenarios are NOT_RUN, exit 2).
 `STOP_PATH_OLD_SOURCE` (this repository at the v0.1.21 commit) adds the check
 of the 0.1.21 lines the upgrade scenarios match.
