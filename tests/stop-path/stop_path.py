@@ -19,8 +19,22 @@ with one `-e WOOW_RESET_RECEIPT=...` added for S3 only.
   S1b S1 with /data/pi-agent and /data/claude pre-seeded (SEED_DIRS, SEED_FILES).
   S2b S2 with the same pre-seeded data: with the option on and no receipt, 0.1.21 deleted both trees.
       For S1b and S2b the mock lists both trees (MANIFEST_SCRIPT: type, inode, mode, owner, size,
-      mtime_ns, sha256) right before docker run and again after the container stops; the two
-      manifests must be identical.
+      mtime_ns, sha256, link count, ctime_ns, and the time the listing began and ended) right before
+      docker run and again after the container stops; the two manifests must be identical, and their
+      times must bracket the container's StartedAt and FinishedAt.
+
+Upgrade scenarios: the released 0.1.21 image (--old-image, pinned by digest; --old-source, the v0.1.21 commit
+checked out), then this run's image, on the same data root of one UpgradeTestEnv, as the upgrade test runs
+them. The data root is pre-seeded (SEED_DIRS, UPGRADE_SEED_FILES); the mock lists the whole data root and
+/share right before 0.1.21's docker run, after 0.1.21 stopped (right before 0.1.22's docker run) and after
+0.1.22 exited or stopped.
+  U1  the update procedure: a 0.1.21 receipt and the option off. 0.1.21 starts once (it must remove the
+      receipt and keep the data), is stopped, then 0.1.22 must start normally and keep the data.
+  U2  stuck: the option on and no receipt. 0.1.21 deletes the pre-seeded trees, writes its receipt and fails
+      to save the options (the Store's mock does not mock POST /addons/self/options and answers 404; the
+      0.1.21 helper treats every status but 200 alike), so the receipt stays. Then 0.1.22 with the option
+      still on must stop at the first check and leave everything as 0.1.21 left it.
+  U2b as U2, then 0.1.22 with the option turned off: it must stop on the receipt the same way.
 
 Each scenario gets a new UpgradeTestEnv. The stop scenarios are watched from docker run until the container
 exits or a window derived from S0's cold start ends; the watchdog is probed from the mock about every second.
@@ -29,7 +43,7 @@ the pre-seeded data) goes to --evidence. Exit: 0 confirmed or partial, 1 refuted
 problem, 3 environment broken.
 
   stop_path.py run --tooling DIR --source DIR --image REF --expect-revision SHA --evidence DIR --work DIR
-                  [--sbom FILE --archive-manifest FILE]
+                  --old-image REF@DIGEST --old-source DIR --old-revision SHA [--sbom FILE --archive-manifest FILE]
   stop_path.py selfcheck --evidence DIR
 """
 from __future__ import annotations
@@ -78,8 +92,27 @@ SEED_FILES = {
     'data/claude/settings.json': (0o644, '{"note": "synthetic legacy Claude state written by the stop-path check"}\n'),
     'data/claude/projects/notes.md': (0o644, '# Notes\n\nWritten by the stop-path check before the add-on started.\n'),
 }
+# The upgrade scenarios run normal starts on the seed. pi-seed rewrites a settings.json without "tuiMode" on every
+# start (its settings migration), so their seed has one: a normal start then leaves every pre-seeded file alone.
+UPGRADE_SEED_FILES = {
+    **SEED_FILES,
+    'data/pi-agent/settings.json': (
+        0o600, '{"defaultProvider": "stop-path-check", "defaultModel": "none", "tuiMode": "regular"}\n'),
+}
+OLD_VERSION = '0.1.21'
+UPGRADE_SCENARIOS = [
+    {'id': 'U1', 'title': 'update procedure: 0.1.21 with its receipt and the option off, then 0.1.22',
+     'upgrade': 'prevent', 'receipt_021': True, 'options': {'old': False, 'new': False}},
+    {'id': 'U2', 'title': 'stuck: 0.1.21 resets but cannot turn the option off, then 0.1.22 with the option on',
+     'upgrade': 'stuck', 'options': {'old': True, 'new': True}, 'trigger': V.OPTION_MESSAGE},
+    {'id': 'U2b', 'title': 'stuck: 0.1.21 resets but cannot turn the option off, then 0.1.22 with the option off',
+     'upgrade': 'stuck', 'options': {'old': True, 'new': False},
+     'trigger': V.RECEIPT_MESSAGE.format(receipt=V.DEFAULT_RECEIPT)},
+]
+UPGRADE_EVIDENCE = 'manifests.json'
+PHASE_EVIDENCE = ('addon.log', 'inspect.json', 'data-listing.json', 'docker-run-args.json')
 # Per-call limits (seconds) of the docker commands this driver runs itself; the Store's calls keep their own.
-TIMEOUT = {'inspect': 60, 'image': 180, 'exec': 30, 'logs': 120, 'listing': 180}
+TIMEOUT = {'inspect': 60, 'image': 180, 'exec': 30, 'logs': 120, 'listing': 180, 'stop': 180}
 IN_IMAGE = {  # source file -> path in the image
     'rootfs/etc/s6-overlay/scripts/init-woow': '/etc/s6-overlay/scripts/init-woow',
     'rootfs/usr/local/bin/woow-reset-pi-state': '/usr/local/bin/woow-reset-pi-state',
@@ -126,9 +159,15 @@ print(json.dumps({'root': root, 'truncated': truncated, 'checked': {p: entry(os.
 '''
 PRESEED_EVIDENCE = 'preseed-manifests.json'
 # Also run in the mock's container: every entry of the given trees under the data root, at any depth (symlinks are
-# listed, not followed), each file hashed in full. Listing or read errors and a cut-off are reported, never skipped.
+# listed, not followed), each file hashed in full, with its link count and ctime. Listing or read errors and a
+# cut-off are reported, never skipped. taken_at and taken_until: when the listing began and ended (UTC, ns), read
+# from the same host clock as docker's StartedAt and FinishedAt.
 MANIFEST_SCRIPT = r'''
-import hashlib, json, os, stat, sys
+import hashlib, json, os, stat, sys, time
+def now():
+    ns = time.time_ns()
+    return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(ns // 10**9)) + '.%09dZ' % (ns % 10**9)
+taken_at = now()
 root, trees = sys.argv[1], sys.argv[2:]
 LIMIT = 20000
 entries, errors, state = {}, [], {'truncated': False}
@@ -142,7 +181,7 @@ def entry(p):
     kind = ('dir' if stat.S_ISDIR(st.st_mode) else 'file' if stat.S_ISREG(st.st_mode)
             else 'symlink' if stat.S_ISLNK(st.st_mode) else 'other')
     e = {'type': kind, 'ino': st.st_ino, 'mode': oct(stat.S_IMODE(st.st_mode)), 'uid': st.st_uid, 'gid': st.st_gid,
-         'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
+         'size': st.st_size, 'mtime_ns': st.st_mtime_ns, 'nlink': st.st_nlink, 'ctime_ns': st.st_ctime_ns}
     if kind == 'symlink':
         e['target'] = os.readlink(p)
     elif kind == 'file':
@@ -175,7 +214,27 @@ for tree in trees:
         if not all(add(os.path.join(d, name)) for name in dirs + sorted(files)):
             break
 print(json.dumps({'root': root, 'trees': trees, 'entries': entries, 'errors': errors,
-                  'truncated': state['truncated']}, sort_keys=True))
+                  'truncated': state['truncated'], 'taken_at': taken_at, 'taken_until': now()}, sort_keys=True))
+'''
+# Also run in the mock's container (root): one small file under the data root, its content base64 (the receipt
+# 0.1.21 wrote is root's; the runner may not read it).
+READ_SCRIPT = r'''
+import base64, hashlib, json, os, stat, sys
+path = os.path.join(sys.argv[1], sys.argv[2])
+out = {'path': sys.argv[2], 'type': None}
+try:
+    st = os.lstat(path)
+    out['type'] = 'file' if stat.S_ISREG(st.st_mode) else 'other'
+    if out['type'] == 'file':
+        with open(path, 'rb') as f:
+            data = f.read(4097)
+        out.update(content_b64=base64.b64encode(data[:4096]).decode(), truncated=len(data) > 4096,
+                   sha256=hashlib.sha256(data).hexdigest() if len(data) <= 4096 else None)
+except FileNotFoundError:
+    pass
+except OSError as x:
+    out['errno'] = x.errno
+print(json.dumps(out))
 '''
 
 
@@ -274,15 +333,9 @@ def check_image(image, source, expect_revision, expect_version, sbom, archive_ma
     else:
         cross_check = 'not available (' + ', '.join(n for n, v in (('SBOM imageID', sbom_id), ('archive manifest', config_digest)) if not v) + ')'
     # The stop-path files in the image are this checkout's.
-    hashes = {}
-    out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', image, *IN_IMAGE.values()], check=False,
-              timeout=TIMEOUT['image'])
-    in_image = {line.split()[-1]: line.split()[0] for line in out.stdout.splitlines() if len(line.split()) == 2}
-    for rel, target in IN_IMAGE.items():
-        want = hashlib.sha256((source / rel).read_bytes()).hexdigest()
-        hashes[target] = {'image': in_image.get(target), 'source': want}
-        if in_image.get(target) != want:
-            problems.append(f'{target} in the image ({in_image.get(target)}) is not this checkout\'s {rel} ({want})')
+    hashes, mismatched = in_image_hashes(image, source)
+    problems += [f'{target} in the image ({hashes[target]["image"]}) is not this checkout\'s {rel} ({hashes[target]["source"]})'
+                 for rel, target in mismatched]
     out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'stat', image, '-c', '%n', *DEPENDENCY_MARKERS], check=False,
               timeout=TIMEOUT['image'])
     found = set(out.stdout.split())
@@ -303,14 +356,62 @@ def check_image(image, source, expect_revision, expect_version, sbom, archive_ma
     return checked, code_server_run
 
 
+def in_image_hashes(image, source):
+    """({path in the image: {image, source}} of the IN_IMAGE files, [(source file, path) that differ])."""
+    out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', image, *IN_IMAGE.values()], check=False,
+              timeout=TIMEOUT['image'])
+    in_image = {line.split()[-1]: line.split()[0] for line in out.stdout.splitlines() if len(line.split()) == 2}
+    hashes, mismatched = {}, []
+    for rel, target in IN_IMAGE.items():
+        want = hashlib.sha256((source / rel).read_bytes()).hexdigest()
+        hashes[target] = {'image': in_image.get(target), 'source': want}
+        if in_image.get(target) != want:
+            mismatched.append((rel, target))
+    return hashes, mismatched
+
+
+def check_old_image(image, old_source, expect_revision, old_config):
+    """What was checked of the released image the upgrade scenarios start with, and why it cannot be used ('problems',
+    empty when it can): its labels (the pinned commit `expect_revision`, OLD_VERSION, amd64), the digest it was
+    pulled by among its RepoDigests, and its init-woow and woow-reset-pi-state against `old_source` (that commit
+    checked out). Harness when docker cannot inspect it."""
+    info = json.loads(run(['docker', 'image', 'inspect', image]).stdout)[0]
+    labels = (info.get('Config') or {}).get('Labels') or {}
+    problems = []
+    if str(old_config.get('version')) != OLD_VERSION:
+        problems.append(f'the old source\'s config.yaml says version {old_config.get("version")!r}, not {OLD_VERSION}')
+    if labels.get('org.opencontainers.image.revision') != expect_revision:
+        problems.append(f'label org.opencontainers.image.revision is {labels.get("org.opencontainers.image.revision")!r}, '
+                        f'not the released commit {expect_revision}')
+    if labels.get('io.hass.version') != OLD_VERSION:
+        problems.append(f'label io.hass.version is {labels.get("io.hass.version")!r}, not {OLD_VERSION}')
+    if labels.get('io.hass.arch') != 'amd64' or info.get('Architecture') != 'amd64':
+        problems.append(f'not an amd64 image (io.hass.arch {labels.get("io.hass.arch")!r}, Architecture {info.get("Architecture")!r})')
+    # Pinned: pulled by a digest that docker reports for it (as its ID in the containerd image store, else among its
+    # RepoDigests).
+    digest = image.split('@', 1)[1] if '@' in image else None
+    if not digest or not (info.get('Id') == digest or any(d.endswith('@' + digest) for d in info.get('RepoDigests') or [])):
+        problems.append(f'{image} is not pinned by a digest docker reports for it (ID {info.get("Id")}, RepoDigests '
+                        f'{info.get("RepoDigests")!r})')
+    hashes, mismatched = in_image_hashes(image, old_source)
+    problems += [f'{target} in the image ({hashes[target]["image"]}) is not the released {rel} ({hashes[target]["source"]})'
+                 for rel, target in mismatched]
+    return {'image': image, 'id': info['Id'], 'created': info.get('Created'), 'architecture': info.get('Architecture'),
+            'repo_digests': info.get('RepoDigests'), 'expect_revision': expect_revision, 'expect_version': OLD_VERSION,
+            'labels': {k: labels.get(k) for k in ('io.hass.version', 'io.hass.arch', 'org.opencontainers.image.revision',
+                                                   'org.opencontainers.image.version')},
+            'files': hashes, 'problems': problems}
+
+
 # --- one scenario --------------------------------------------------------------
-def captured_run_args(ur, env, image, config, options):
+def captured_run_args(ur, env, image, config, options, phase='new'):
     """The add-on's `docker run` arguments exactly as UpgradeTestEnv.start() builds them; start() also writes
-    the mock's addon.json, /data/options.json and the mount directories, as in the upgrade test."""
+    the mock's addon.json, /data/options.json and the mount directories, as in the upgrade test. `phase`: 'old' for
+    the version an upgrade starts from, 'new' for this run's (the container's name ends with it)."""
     calls, real = [], ur.docker
     ur.docker = lambda *args, check=True: calls.append(list(args)) or ''
     try:
-        name = env.start('new', image, config, options)
+        name = env.start(phase, image, config, options)
     finally:
         ur.docker = real
     if len(calls) != 1 or calls[0][:1] != ['run'] or calls[0][-1] != image or name not in calls[0]:
@@ -318,40 +419,42 @@ def captured_run_args(ur, env, image, config, options):
     return calls[0], name
 
 
-def seed(root):
-    """Write SEED_DIRS and SEED_FILES under the data root `root` (S1b, S2b), with their modes set explicitly."""
+def seed(root, files=SEED_FILES):
+    """Write SEED_DIRS and `files` (SEED_FILES, or UPGRADE_SEED_FILES) under the data root `root`, with their modes
+    set explicitly."""
     for rel, mode in sorted(SEED_DIRS.items()):
         (root / rel).mkdir(parents=True, exist_ok=True)
         os.chmod(root / rel, mode)
-    for rel, (mode, content) in sorted(SEED_FILES.items()):
+    for rel, (mode, content) in sorted(files.items()):
         (root / rel).write_text(content, encoding='utf-8')
         os.chmod(root / rel, mode)
 
 
-def seed_problems_on_host(root):
-    """Why the pre-seeded data under `root` is not as SEED_DIRS and SEED_FILES say, as the runner sees it."""
+def seed_problems_on_host(root, files=SEED_FILES):
+    """Why the pre-seeded data under `root` is not as SEED_DIRS and `files` say, as the runner sees it."""
     problems = []
     for rel in sorted(SEED_DIRS):
         p = root / rel
         if p.is_symlink() or not p.is_dir():
             problems.append(f'pre-seeded directory {rel} is not in place before the start')
-    for rel, (_, content) in sorted(SEED_FILES.items()):
+    for rel, (_, content) in sorted(files.items()):
         p = root / rel
         if p.is_symlink() or not p.is_file() or p.read_text(encoding='utf-8') != content:
             problems.append(f'pre-seeded file {rel} is not in place before the start')
     return problems
 
 
-def seed_manifest_problems(manifest):
-    """Why the mock's manifest from before the start does not show exactly the pre-seeded data (empty when it does):
-    the same paths, types and modes, and each file's sha256."""
+def seed_manifest_problems(manifest, files=SEED_FILES):
+    """Why the mock's manifest from before the start does not show exactly the pre-seeded data inside the pre-seeded
+    trees (empty when it does): the same paths, types and modes, and each file's sha256. Entries outside those trees
+    (the upgrade scenarios list the whole data root) are not looked at here."""
     if not V.manifest_complete(manifest):
         return ['the manifest of the pre-seeded data before the start is incomplete: '
                 f'{(manifest or {}).get("errors") or "cut short or unreadable"}']
-    entries = manifest['entries']
+    entries = {p: e for p, e in manifest['entries'].items() if V.under(p, V.PRESEED_ROOTS)}
     want = {rel: ('dir', oct(mode), None) for rel, mode in SEED_DIRS.items()}
     want.update({rel: ('file', oct(mode), hashlib.sha256(content.encode('utf-8')).hexdigest())
-                 for rel, (mode, content) in SEED_FILES.items()})
+                 for rel, (mode, content) in files.items()})
     problems = [f'{rel} is missing from the manifest before the start' for rel in sorted(set(want) - set(entries))]
     problems += [f'{rel} is in the manifest before the start but was not pre-seeded' for rel in sorted(set(entries) - set(want))]
     for rel in sorted(set(want) & set(entries)):
@@ -362,10 +465,17 @@ def seed_manifest_problems(manifest):
     return problems
 
 
-def manifest(env):
-    """The mock's manifest (MANIFEST_SCRIPT) of the pre-seeded trees, read as root through its /upgrade-data."""
-    return json.loads(run(['docker', 'exec', '-i', env.supervisor, 'python', '-', '/upgrade-data', *V.PRESEED_ROOTS],
+def manifest(env, roots=V.PRESEED_ROOTS):
+    """The mock's manifest (MANIFEST_SCRIPT) of the trees `roots` (the pre-seeded trees, or the upgrade scenarios'
+    UPGRADE_ROOTS), read as root through its /upgrade-data."""
+    return json.loads(run(['docker', 'exec', '-i', env.supervisor, 'python', '-', '/upgrade-data', *roots],
                           input=MANIFEST_SCRIPT, timeout=TIMEOUT['listing']).stdout)
+
+
+def read_file(env, rel):
+    """One small file under the data root as the mock reads it as root (READ_SCRIPT)."""
+    return json.loads(run(['docker', 'exec', '-i', env.supervisor, 'python', '-', '/upgrade-data', rel],
+                          input=READ_SCRIPT, timeout=TIMEOUT['exec']).stdout)
 
 
 def prepare(spec, ur, env, config, image):
@@ -390,9 +500,9 @@ def prepare(spec, ur, env, config, image):
     return data_dir, argv, name
 
 
-def pre_start_problems(spec, data_dir, state_dir):
+def options_problems(want, data_dir, state_dir):
+    """Why /data/options.json or the mock's options do not have reset_pi_state `want` (empty when both have it)."""
     problems = []
-    want = bool((spec.get('options') or {}).get('reset_pi_state', False))
     try:
         if json.loads((data_dir / 'options.json').read_text(encoding='utf-8')).get('reset_pi_state') is not want:
             problems.append(f'/data/options.json does not have reset_pi_state: {str(want).lower()}')
@@ -400,6 +510,11 @@ def pre_start_problems(spec, data_dir, state_dir):
             problems.append(f'the mock\'s /addons/self/options/config does not have reset_pi_state: {str(want).lower()}')
     except (OSError, ValueError) as e:
         problems.append(f'cannot read the test options: {e}')
+    return problems
+
+
+def pre_start_problems(spec, data_dir, state_dir):
+    problems = options_problems(bool((spec.get('options') or {}).get('reset_pi_state', False)), data_dir, state_dir)
     receipt = data_dir / '.woow-reset-pi-state'
     if spec.get('receipt'):
         if not receipt.is_file() or receipt.is_symlink() or receipt.read_text(encoding='utf-8') != RECEIPT_CONTENT:
@@ -443,7 +558,8 @@ def masked(value, token):
 
 
 def collect(env, container, sdir, token):
-    """The full log (stdout and stderr in docker's order), docker inspect, the data listing and the mock's requests."""
+    """The full log (stdout and stderr in docker's order), docker inspect, the data listing and the mock's requests
+    since this container's UpgradeTestEnv.start() (all of them in a scenario with one start)."""
     try:
         logs = subprocess.run(['docker', 'logs', '--timestamps', container], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, encoding='utf-8', errors='replace', timeout=TIMEOUT['logs'])
@@ -457,7 +573,8 @@ def collect(env, container, sdir, token):
                              input=LISTING_SCRIPT, timeout=TIMEOUT['listing']).stdout)
     write_json(sdir / 'data-listing.json', listing)
     requests = env.state / 'requests.log'
-    (sdir / 'mock-requests.log').write_text(requests.read_text(encoding='utf-8') if requests.is_file() else '', encoding='utf-8')
+    raw = requests.read_bytes()[getattr(env, 'log_start', 0) or 0:] if requests.is_file() else b''
+    (sdir / 'mock-requests.log').write_text(raw.decode('utf-8', errors='replace'), encoding='utf-8')
     return logs.stdout, inspect, listing
 
 
@@ -517,6 +634,112 @@ def run_scenario(spec, ur, uc, config, settings, hooks, image_id, image, work, s
         env.close()
     if 'preseed' in obs:
         write_json(sdir / PRESEED_EVIDENCE, obs['preseed'])
+    return obs
+
+
+def upgrade_manifest_problems(spec, before):
+    """Why the manifest taken right before 0.1.21's docker run does not show the upgrade scenario's setup: the seed in
+    the pre-seeded trees, and the 0.1.21 receipt (U1) or none (U2, U2b)."""
+    problems = seed_manifest_problems(before, UPGRADE_SEED_FILES)
+    if not V.manifest_complete(before):
+        return problems
+    if V.manifest_times(before) is None:
+        problems.append('the manifest before 0.1.21 started has no time it was taken')
+    receipt = before['entries'].get(V.RECEIPT_PATH)
+    if spec.get('receipt_021'):
+        want = hashlib.sha256(V.RECEIPT_021_EXAMPLE.encode('utf-8')).hexdigest()
+        if not receipt or receipt.get('type') != 'file' or receipt.get('sha256') != want:
+            problems.append(f'the 0.1.21 receipt {V.RECEIPT_021_EXAMPLE.strip()!r} is not in place before 0.1.21 starts')
+    elif receipt is not None:
+        problems.append('a receipt exists before 0.1.21 starts')
+    return problems
+
+
+def upgrade_options(ur, old_config, new_config, reset):
+    """Each version's /data/options.json as the upgrade test builds them (config.yaml defaults of both versions, with
+    reset_pi_state `reset` laid over them): [0.1.21's, this run's]."""
+    given = {'reset_pi_state': reset}
+    ur.check_test_options(given, [old_config, new_config])
+    return ur.build_test_options([old_config, new_config], given)[0]
+
+
+def stop_container(name, config):
+    """Stop a running version as an update stops it (docker stop with config.yaml's timeout, as UpgradeTestEnv.stop()
+    does); the container is kept for its log and docker inspect until UpgradeTestEnv.close()."""
+    run(['docker', 'stop', '-t', str(config.get('timeout', 10)), name], timeout=TIMEOUT['stop'])
+
+
+def run_upgrade_scenario(spec, ur, uc, old, new, settings, hooks, work, sdir, window):
+    """The observation dict of one upgrade scenario (verdict.upgrade_verdict reads it). One UpgradeTestEnv, as the
+    upgrade test has: the released version `old` ({image, image_id, config}) starts on a fresh, pre-seeded data root
+    and is stopped, then this run's version `new` starts on the same directories. The mock lists the whole data root
+    and /share (UPGRADE_ROOTS) as the last step before each docker run and after 0.1.22 exited or was stopped.
+    Evidence: manifests.json, and per phase (old/, new/) the full log, docker inspect, the data listing, the mock's
+    requests of that phase and the argv."""
+    sdir.mkdir(parents=True)
+    obs = {'precondition_errors': [], 'manifests': {}}
+    env = ur.UpgradeTestEnv(work / spec['id'], hooks)
+    token, phase = env.token, None
+    try:
+        env.open()
+        data_dir = env.data / 'data'
+        data_dir.mkdir(parents=True, exist_ok=True)
+        seed(env.data, UPGRADE_SEED_FILES)
+        if spec.get('receipt_021'):
+            (data_dir / '.woow-reset-pi-state').write_text(V.RECEIPT_021_EXAMPLE, encoding='utf-8')
+            os.chmod(data_dir / '.woow-reset-pi-state', 0o644)
+        options = {p: upgrade_options(ur, old['config'], new['config'], spec['options'][p]) for p in ('old', 'new')}
+        for phase, side, before in (('old', old, 'before_old'), ('new', new, 'after_old')):
+            pdir = sdir / phase
+            pdir.mkdir()
+            argv, name = captured_run_args(ur, env, side['image'], side['config'], options[phase][0 if phase == 'old' else 1],
+                                           phase)
+            write_json(pdir / 'docker-run-args.json', masked(argv, token))
+            obs['precondition_errors'] += [f'{phase}: {x}' for x in options_problems(spec['options'][phase], data_dir, env.state)]
+            if phase == 'old':
+                obs['precondition_errors'] += seed_problems_on_host(env.data, UPGRADE_SEED_FILES)
+            # The last step before docker run, as in S1b and S2b; for 0.1.22 also after 0.1.21 stopped.
+            obs['manifests'][before] = manifest(env, V.UPGRADE_ROOTS)
+            if phase == 'old':
+                obs['precondition_errors'] += upgrade_manifest_problems(spec, obs['manifests'][before])
+            started_at = time.monotonic()
+            ur.docker(*argv)
+            p = obs[phase] = {'image': side['image'], 'version': str(side['config'].get('version')), 'container': {}}
+            inspect = json.loads(run(['docker', 'inspect', name]).stdout)[0]
+            obs['precondition_errors'] += [f'{phase}: {x}' for x in container_problems({}, inspect, side['image_id'], data_dir)]
+            probe = uc.startup_probe(side['config'], settings)
+            host = ur.addon_ip(side['config'])
+            stopped_here = phase == 'old' or spec['upgrade'] == 'prevent'  # a normal start: stopped by this driver
+            if stopped_here:
+                observe_control(p, ur, env, name, probe, host, started_at, pdir)
+                p['container_at_check'] = dict(p['container'])
+                stop_container(name, side['config'])  # what an update does to the running version
+            else:
+                observe_stop(p, ur, env, name, probe['url'].replace('[HOST]', host), probe['below'], started_at, window)
+            log, inspect, listing = collect(env, name, pdir, token)
+            p['log'] = log
+            p['requests'] = (pdir / 'mock-requests.log').read_text(encoding='utf-8').splitlines()
+            state = inspect.get('State') or {}
+            p['container'].update({'state': state.get('Status'), 'oom_killed': state.get('OOMKilled'),
+                                   'started_at': state.get('StartedAt'), 'finished_at': state.get('FinishedAt'),
+                                   'runtime_s': None if state.get('Running') else docker_seconds(state.get('StartedAt'), state.get('FinishedAt'))})
+            if stopped_here:  # a stop scenario keeps what observe_stop saw at the end of its window, as S1-S2b do
+                p['container'].update({'exited': not state.get('Running'), 'exit_code': None if state.get('Running') else state.get('ExitCode'),
+                                       'stopped_by_the_check': True})
+            checked = listing.get('checked') or {}
+            p['footprints'] = {x: checked.get(x) is not None for x in V.FOOTPRINTS}
+            if phase == 'old':
+                p['receipt_read'] = read_file(env, V.RECEIPT_PATH)
+            else:
+                p['after_while_running'] = bool(state.get('Running'))
+        # After 0.1.22 exited (U2, U2b) or was stopped (U1).
+        obs['manifests']['after_new'] = manifest(env, V.UPGRADE_ROOTS)
+    except Exception as e:  # recorded as ERROR, never as a product verdict
+        obs['error'] = f'{type(e).__name__}: {e} (phase {phase})'
+        obs['traceback'] = traceback.format_exc()
+    finally:
+        env.close()
+    write_json(sdir / UPGRADE_EVIDENCE, obs['manifests'])
     return obs
 
 
@@ -587,9 +810,35 @@ def observe_stop(obs, ur, env, container, url, below, started_at, window):
 
 
 # --- the whole check ------------------------------------------------------------
+def without_logs(obs):
+    """The observation without the add-on logs (kept in addon.log, per phase in an upgrade scenario)."""
+    out = {k: v for k, v in obs.items() if k != 'log'}
+    for phase in ('old', 'new'):
+        if isinstance(out.get(phase), dict):
+            out[phase] = {k: v for k, v in out[phase].items() if k != 'log'}
+    return out
+
+
 def result_record(spec, obs, verdict_or_control):
     return {'id': spec['id'], 'title': spec['title'], 'trigger': spec.get('trigger'), 'override': spec.get('override'),
-            **verdict_or_control, 'observation': {k: v for k, v in obs.items() if k != 'log'}}
+            'upgrade': spec.get('upgrade'), **verdict_or_control, 'observation': without_logs(obs)}
+
+
+def check_old(a, yaml):
+    """The released version the upgrade scenarios start with ({image, image_id, config}), and why it cannot be used
+    (written to image-0.1.21.json)."""
+    old_source = pathlib.Path(a.old_source)
+    old = {'image': a.old_image, 'image_id': None, 'config': {}}
+    try:
+        old['config'] = yaml.safe_load((old_source / 'config.yaml').read_text(encoding='utf-8')) or {}
+        checked = check_old_image(a.old_image, old_source, a.old_revision, old['config'])
+        checked['strings'] = V.old_source_strings_problems(
+            (old_source / 'rootfs/etc/s6-overlay/scripts/init-woow').read_text(encoding='utf-8'),
+            (old_source / 'rootfs/usr/local/bin/woow-reset-pi-state').read_text(encoding='utf-8'))
+    except (Harness, OSError, ValueError, LookupError, yaml.YAMLError) as e:
+        checked = {'image': a.old_image, 'problems': [f'cannot check the released image or its source: {e}'], 'strings': []}
+    old['image_id'] = checked.get('id')
+    return old, checked
 
 
 def cmd_run(a):
@@ -621,13 +870,19 @@ def cmd_run(a):
         return finish(evidence, summary, {'verdict': V.NOT_RUN, 'reasons': [f'the image or the markers cannot be used: {e}']}, [], None,
                       (2, 'harness problem: the image under test is not this run\'s build of this checkout, or the log markers '
                           'changed; no scenario ran'))
+    # The released 0.1.21: a problem here stops only the upgrade scenarios (NOT_RUN, a harness problem).
+    old, old_checked = check_old(a, yaml)
+    write_json(evidence / f'image-{OLD_VERSION}.json', old_checked)
+    summary['old_image'] = old_checked
+    old_problems = old_checked['problems'] + old_checked['strings']
+    new = {'image': a.image, 'image_id': image['id'], 'config': config}
     control_spec = SCENARIOS[0]
     obs = run_scenario(control_spec, ur, uc, config, settings, hooks, image['id'], a.image, work, evidence / 'S0')
     control = V.control_verdict(obs)
     write_json(evidence / 'S0' / 'result.json', result_record(control_spec, obs, control))
     if control['verdict'] != V.CONTROL_OK:
-        rows = [{'id': s['id'], 'title': s['title'], 'verdict': V.NOT_RUN, 'reasons': ['S0 failed: environment broken'], 'facts': {}}
-                for s in SCENARIOS[1:]]
+        rows = [{'id': s['id'], 'title': s['title'], 'upgrade': s.get('upgrade'), 'verdict': V.NOT_RUN,
+                 'reasons': ['S0 failed: environment broken'], 'facts': {}} for s in SCENARIOS[1:] + UPGRADE_SCENARIOS]
         return finish(evidence, summary, control, rows, None)
     window = V.observation_window(control['time_to_healthy_s'])
     rows = []
@@ -636,6 +891,15 @@ def cmd_run(a):
         result = V.scenario_verdict(spec, obs, control)
         write_json(evidence / spec['id'] / 'result.json', result_record(spec, obs, result))
         rows.append({'id': spec['id'], 'title': spec['title'], **result})
+    for spec in UPGRADE_SCENARIOS:
+        if old_problems:
+            rows.append({'id': spec['id'], 'title': spec['title'], 'upgrade': spec['upgrade'], 'verdict': V.NOT_RUN, 'facts': {},
+                         'reasons': [f'the released {OLD_VERSION} image or its source cannot be used: ' + '; '.join(old_problems)]})
+            continue
+        obs = run_upgrade_scenario(spec, ur, uc, old, new, settings, hooks, work, evidence / spec['id'], window)
+        result = V.upgrade_verdict(spec, obs, control, SEED_DIRS, UPGRADE_SEED_FILES)
+        write_json(evidence / spec['id'] / 'result.json', result_record(spec, obs, result))
+        rows.append({'id': spec['id'], 'title': spec['title'], 'upgrade': spec['upgrade'], **result})
     return finish(evidence, summary, control, rows, window)
 
 
@@ -649,7 +913,16 @@ def finish(evidence, summary, control, rows, window, outcome=None):
         img = summary['image']
         lines += [f'Image `{img["image"]}` {img["id"]}, revision {img["labels"]["org.opencontainers.image.revision"]}, '
                   f'version {img["labels"]["io.hass.version"]}; SBOM image ID cross-check: {img["sbom_cross_check"]}.', '']
-    lines += V.summary_table(control, rows, window)
+    if summary.get('old_image'):
+        old = summary['old_image']
+        lines += [f'Released image `{old.get("image")}` {old.get("id")}, revision '
+                  f'{(old.get("labels") or {}).get("org.opencontainers.image.revision")}, version '
+                  f'{(old.get("labels") or {}).get("io.hass.version")}; problems: '
+                  f'{"; ".join((old.get("problems") or []) + (old.get("strings") or [])) or "none"}.', '']
+    lines += V.summary_table(control, [r for r in rows if not r.get('upgrade')], window)
+    upgrade_rows = [r for r in rows if r.get('upgrade')]
+    if upgrade_rows:
+        lines += ['', f'**Upgrade from the released {OLD_VERSION}**', '', *V.upgrade_table(upgrade_rows)]
     reasons = [f'- {r["id"]} {r["verdict"]}: {reason}' for r in rows for reason in r.get('reasons') or []]
     reasons = [f'- S0 {control.get("verdict")}: {reason}' for reason in control.get('reasons') or []] + reasons
     if reasons:
@@ -669,8 +942,9 @@ def finish(evidence, summary, control, rows, window, outcome=None):
     elif control.get('verdict') != V.CONTROL_OK:  # S0 never ran: the image or the markers failed the check first
         print(f'::error title=Reset stop path::{label}')
     for r in rows:
-        # NOT_RUN rows follow from the control's own error above.
-        level = {V.REFUTED: 'error', V.CONTRADICTED: 'error', V.PARTIAL: 'warning', V.NOT_RUN: None}.get(
+        # NOT_RUN rows follow from the control's own error above, unless the control passed (the released image).
+        not_run = 'error' if control.get('verdict') == V.CONTROL_OK else None
+        level = {V.REFUTED: 'error', V.CONTRADICTED: 'error', V.PARTIAL: 'warning', V.NOT_RUN: not_run}.get(
             r['verdict'], 'error' if r['verdict'] in V.HARNESS else None)
         if level:
             print(f'::{level} title=Reset stop path::{r["id"]} {r["verdict"]}; see the summary table')
@@ -715,11 +989,45 @@ def cmd_selfcheck(a):
             if not (again == record.get('verdict') == listed):
                 problems.append(f'{spec["id"]}: verdicts disagree (result.json {record.get("verdict")}, summary {listed}, '
                                 f'recomputed {again})')
+    for spec in UPGRADE_SCENARIOS:
+        problems += upgrade_selfcheck(spec, evidence / spec['id'], summary, control)
     for p in problems:
         print(f'::error title=Reset stop path self-check::{p}')
     if not problems:
         print('Self-check: every scenario left its evidence, and the verdicts follow from it.')
     return 1 if problems else 0
+
+
+def upgrade_selfcheck(spec, sdir, summary, control):
+    """Why an upgrade scenario's evidence is missing or does not give its recorded verdict (empty when it does)."""
+    problems = []
+    names = ['result.json', UPGRADE_EVIDENCE] + [f'{phase}/{name}' for phase in ('old', 'new') for name in PHASE_EVIDENCE]
+    for name in names:
+        p = sdir / name
+        if not p.is_file() or p.stat().st_size == 0:
+            problems.append(f'{spec["id"]}: {name} is missing or empty')
+    if not (sdir / 'result.json').is_file():
+        return problems
+    record = json.loads((sdir / 'result.json').read_text(encoding='utf-8'))
+    obs = dict(record.get('observation') or {})
+    if (sdir / UPGRADE_EVIDENCE).is_file() and \
+            json.loads((sdir / UPGRADE_EVIDENCE).read_text(encoding='utf-8')) != obs.get('manifests'):
+        problems.append(f'{spec["id"]}: {UPGRADE_EVIDENCE} and result.json disagree about the manifests')
+    for phase in ('old', 'new'):
+        if not isinstance(obs.get(phase), dict):
+            continue
+        obs[phase] = dict(obs[phase])
+        log, requests = sdir / phase / 'addon.log', sdir / phase / 'mock-requests.log'
+        obs[phase]['log'] = log.read_text(encoding='utf-8') if log.is_file() else ''
+        if not requests.is_file() or requests.read_text(encoding='utf-8').splitlines() != obs[phase].get('requests'):
+            problems.append(f'{spec["id"]}: {phase}/mock-requests.log and result.json disagree about the mock\'s requests')
+    if control is not None:
+        again = V.upgrade_verdict(spec, obs, control, SEED_DIRS, UPGRADE_SEED_FILES)['verdict']
+        listed = next((s['verdict'] for s in summary.get('scenarios', []) if s['id'] == spec['id']), None)
+        if not (again == record.get('verdict') == listed):
+            problems.append(f'{spec["id"]}: verdicts disagree (result.json {record.get("verdict")}, summary {listed}, '
+                            f'recomputed {again})')
+    return problems
 
 
 def main(argv=None):
@@ -734,6 +1042,9 @@ def main(argv=None):
     r.add_argument('--archive-manifest', help="manifest.json of this run's saved image archive (image ID cross-check)")
     r.add_argument('--evidence', required=True)
     r.add_argument('--work', required=True)
+    r.add_argument('--old-image', required=True, help=f'the released {OLD_VERSION} image, pulled by digest (REF@sha256:...)')
+    r.add_argument('--old-source', required=True, help=f'this repository checked out at the released {OLD_VERSION} commit')
+    r.add_argument('--old-revision', required=True, help='that commit (the released image\'s revision label)')
     s = sub.add_parser('selfcheck')
     s.add_argument('--evidence', required=True)
     a = p.parse_args(argv)

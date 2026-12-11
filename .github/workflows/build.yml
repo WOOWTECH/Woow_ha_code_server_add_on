@@ -292,8 +292,10 @@ jobs:
   # the way the upgrade test runs it; the check shows whether a reset receipt,
   # reset_pi_state: true or a failed receipt lookup stops init-woow before
   # code-server starts, and whether pre-seeded /data/pi-agent and /data/claude
-  # are left exactly as they were. Scenarios and verdicts:
-  # tests/stop-path/README.md.
+  # are left exactly as they were. The upgrade scenarios then run the released
+  # 0.1.21 image (pinned by digest) and this PR's image on the same data: the
+  # update procedure (U1) and an install stuck on 0.1.21's receipt (U2, U2b).
+  # Scenarios and verdicts: tests/stop-path/README.md.
   stop-path:
     name: Reset stop path (built amd64 image)
     needs: build
@@ -301,9 +303,10 @@ jobs:
     # build.yml (which the Store requires) never runs this job.
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
-    # S0 (up to 6 min) and five stop scenarios (up to 10 min each) fit with
-    # the setup; the first run took 4 min.
-    timeout-minutes: 70
+    # S0 (up to 6 min), five stop scenarios (up to 10 min each) and three
+    # upgrade scenarios (0.1.21 up to 6 min, then 0.1.22 up to 10 min each)
+    # fit with the setup and the 0.1.21 pull; the last run took 5 min.
+    timeout-minutes: 110
     permissions:
       contents: read
       actions: read
@@ -312,6 +315,10 @@ jobs:
       # Woow_HA_App_Store's .addon-sync (upgrade_runtime.py, mock_supervisor.py)
       # is imported, not copied; its Python API is internal, so it is pinned.
       STORE_SHA: 9c28e149b713c91dce2673b8c8ef4cdd2696d350
+      # The released 0.1.21 (tag v0.1.21): its commit, and its public amd64
+      # image pinned by the digest GHCR serves for the 0.1.21 tag.
+      OLD_REVISION: 1ff96e608d8803b3603b924ddfcca2a00e04fd34
+      OLD_IMAGE: ghcr.io/woowtech/woow-ha-code-server-amd64@sha256:5d9de28db60d9e9a84aa34b758d71ac298e2d0b3a8854714eaafa1f5baa50a58
       EVIDENCE: ${{ github.workspace }}/stop-path-evidence
     steps:
       - name: Checkout
@@ -329,15 +336,25 @@ jobs:
           sparse-checkout: .addon-sync
           persist-credentials: false
 
-      - name: Check the Store commit and install its Python requirements
+      - name: Checkout the released 0.1.21 at its commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 1ff96e608d8803b3603b924ddfcca2a00e04fd34
+          path: released-0.1.21
+          sparse-checkout: rootfs
+          persist-credentials: false
+
+      - name: Check the pinned commits and install the Store's Python requirements
         run: |
           set -euo pipefail
           test "$(git -C tooling rev-parse HEAD)" = "${STORE_SHA}"
+          test "$(git -C released-0.1.21 rev-parse HEAD)" = "${OLD_REVISION}"
           python3 -m pip install -r tooling/.addon-sync/requirements.txt
 
-      - name: Unit tests of the verdicts and the scenario setup
+      - name: Unit tests of the verdicts, the scenario setup and the driver glue
         env:
           STOP_PATH_TOOLING: ${{ github.workspace }}/tooling/.addon-sync
+          STOP_PATH_OLD_SOURCE: ${{ github.workspace }}/released-0.1.21
         run: python3 -m unittest discover -s source/tests/stop-path -p 'test_*.py' -v
 
       - name: Find this run's image artifact
@@ -384,6 +401,11 @@ jobs:
           rm -f "${archive}"
           grep -Fxq "Loaded image: upgrade-comparison/${COMPONENT}:new" <<< "${out}"
 
+      - name: Pull the released 0.1.21 image (pinned by digest)
+        # Public on GHCR: no credentials. The driver checks its labels, the
+        # digest and its reset files against the released commit.
+        run: docker pull "${OLD_IMAGE}"
+
       - name: Run the stop-path scenarios
         run: >-
           python3 source/tests/stop-path/stop_path.py run
@@ -391,6 +413,7 @@ jobs:
           --image "upgrade-comparison/${COMPONENT}:new" --expect-revision "${GITHUB_SHA}"
           --sbom "${RUNNER_TEMP}/sbom/${COMPONENT}.syft.json"
           --archive-manifest "${RUNNER_TEMP}/archive-manifest.json"
+          --old-image "${OLD_IMAGE}" --old-source released-0.1.21 --old-revision "${OLD_REVISION}"
           --evidence "${EVIDENCE}" --work "${RUNNER_TEMP}/stop-path-work"
 
       - name: Self-check the evidence

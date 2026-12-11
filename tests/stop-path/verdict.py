@@ -7,12 +7,17 @@ test_verdict.py runs them on synthetic logs.
 Log markers are the exact strings of rootfs/etc/s6-overlay/scripts/init-woow
 and rootfs/usr/local/bin/woow-reset-pi-state; source_strings_problems() fails
 the run when the source no longer contains them verbatim, so a reworded
-message cannot turn into a false verdict.
+message cannot turn into a false verdict. The upgrade scenarios (U1, U2, U2b)
+also match lines of the released 0.1.21; old_source_strings_problems() checks
+them against the 0.1.21 source the job checks out.
 """
 from __future__ import annotations
 
+import base64
+import calendar
 import math
 import re
+import time
 
 # --- exact strings -----------------------------------------------------------
 DEFAULT_RECEIPT = '/data/.woow-reset-pi-state'
@@ -61,10 +66,35 @@ RECEIPT_KEYS = ('type', 'size', 'mode', 'ino', 'mtime_ns', 'sha256')
 # The trees S1b and S2b fill with known files before the start (0.1.21's reset deleted both when the option was on
 # and no receipt existed). Their manifests before the start and after the stop must be identical.
 PRESEED_ROOTS = ('data/pi-agent', 'data/claude')
-MANIFEST_KEYS = ('type', 'ino', 'mode', 'uid', 'gid', 'size', 'mtime_ns', 'sha256', 'target')
-# A directory's size and mtime change when an entry inside it is added or removed: shown as written inside the
-# pre-seeded data (the added and removed lists say what), not as a changed pre-seeded entry.
-DIR_CONTENT_KEYS = ('size', 'mtime_ns')
+# ctime_ns and nlink come last: ctime changes with any write to an entry's inode (content, mode, owner, links,
+# xattrs) and cannot be set back from user space, so a deletion restored with the same content, inode, mode and
+# mtime still shows; nlink shows a hard link added or removed.
+MANIFEST_KEYS = ('type', 'ino', 'mode', 'uid', 'gid', 'size', 'mtime_ns', 'sha256', 'target', 'nlink', 'ctime_ns')
+CTIME = 'ctime_ns'
+# A directory's size, mtime and link count change when an entry inside it is added or removed: shown as written
+# inside the pre-seeded data (the added and removed lists say what), not as a changed pre-seeded entry.
+DIR_CONTENT_KEYS = ('size', 'mtime_ns', 'nlink')
+
+# --- the upgrade scenarios (U1, U2, U2b): the released 0.1.21, then this run's 0.1.22, on the same data ----------
+# Every manifest of an upgrade scenario covers the whole data root and /share.
+UPGRADE_ROOTS = ('data', 'share')
+# The receipt 0.1.21 writes: `date -u +%Y-%m-%dT%H:%M:%SZ` and a newline (v0.1.21 woow-reset-pi-state, line 107).
+RECEIPT_021_FORMAT = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n')
+RECEIPT_021_EXAMPLE = '2026-12-12T01:02:03Z\n'  # U1 writes this one itself
+# 0.1.21 init-woow (DATA=/data/pi-agent), logged through bashio: the receipt cleared with the option off (info),
+# and the reset that deleted the data but could not turn the option off (error).
+OLD_RESET_PREFIX = 'init-woow: reset_pi_state'
+OLD_CLEARED_LINE = 'init-woow: reset_pi_state is off; removed the receipt of the last reset'
+OLD_REVERT_FAILED_LINE = ("init-woow: reset_pi_state: removed /data/pi-agent and /data/claude, but could NOT turn the "
+                          "option off. Turn 'Reset pi state' off in the add-on's Configuration tab. Until then later "
+                          "starts do not remove anything again (receipt /data/.woow-reset-pi-state).")
+# The 0.1.21 helper's save of the options, as the mock logs it ("METHOD PATH STATUS"). The Store's mock does not
+# mock this path and answers 404; the helper treats every status but 200 alike (v0.1.21 helper, line 69).
+OPTIONS_SAVE = re.compile(r'^POST /addons/self/options (\d{3})$')
+# Written by every normal start after the first reset check: init-woow step 7 replaces the file (jq, then mv) and
+# init-user touches the history. U1 needs them to change across each normal start (else its manifests prove
+# nothing); U2 and U2b need them unchanged across 0.1.22.
+NORMAL_START_WRITES = ('data/vscode/User/settings.json', 'data/.zsh_history')
 
 # Observation window of the stop scenarios (S1-S3, S1b, S2b), from the control run's time to a healthy watchdog.
 MIN_WINDOW, MAX_WINDOW = 180, 600
@@ -162,6 +192,72 @@ def source_strings_problems(init_woow, helper, code_server_run=None):
     return problems
 
 
+def old_source_strings_problems(init_woow, helper):
+    """Why the released 0.1.21 source (init-woow and woow-reset-pi-state at the pinned commit) does not have the
+    lines and the behaviour the upgrade scenarios rely on (empty when it does)."""
+    problems = []
+    if 'DATA=/data/pi-agent\n' not in init_woow:
+        problems.append('0.1.21 init-woow does not set DATA=/data/pi-agent')
+    for text in (f'bashio::log.info "{OLD_CLEARED_LINE}"',
+                 'bashio::log.error "' + OLD_REVERT_FAILED_LINE.replace('/data/pi-agent and', '${DATA} and', 1) + '"',
+                 f'bashio::log.info "{DONE_LINE}"'):
+        if text not in init_woow:
+            problems.append(f'0.1.21 init-woow does not have {text!r}')
+    for text in ('if [ "$code" = 200 ]; then', 'echo revert-failed', 'date -u +%Y-%m-%dT%H:%M:%SZ > "$receipt"',
+                 'rm -rf -- "$data" "$legacy_claude"', '"${api}/options"'):
+        if text not in helper:
+            problems.append(f'0.1.21 woow-reset-pi-state does not have {text!r}')
+    return problems
+
+
+# --- times -------------------------------------------------------------------
+RFC3339 = re.compile(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z')
+
+
+def rfc3339_ns(text):
+    """Nanoseconds since the epoch of a UTC time as docker (State.StartedAt) and MANIFEST_SCRIPT write it, or None."""
+    m = RFC3339.fullmatch(text) if isinstance(text, str) else None
+    if not m:
+        return None
+    return calendar.timegm(time.strptime(m[1], '%Y-%m-%dT%H:%M:%S')) * 10**9 + int((m[2] or '').ljust(9, '0'))
+
+
+def manifest_times(manifest):
+    """(taken_at, taken_until) of a manifest in nanoseconds, or None when either is missing or unreadable."""
+    if not isinstance(manifest, dict):
+        return None
+    start, end = rfc3339_ns(manifest.get('taken_at')), rfc3339_ns(manifest.get('taken_until'))
+    return (start, end) if start is not None and end is not None and start <= end else None
+
+
+def taken_around(before, after, container):
+    """Why the manifests `before` and `after` do not bracket one run of a container by their own times ([] when they
+    do): `before` was finished before the container started (State.StartedAt), and `after` was begun after the
+    container finished (State.FinishedAt), or after it started when it still ran. The mock's container and docker
+    read the same host clock."""
+    b, a = manifest_times(before), manifest_times(after)
+    if b is None or a is None:
+        return ['a manifest has no time it was taken (taken_at, taken_until)']
+    container = container or {}
+    started, finished = rfc3339_ns(container.get('started_at')), rfc3339_ns(container.get('finished_at'))
+    if started is None:
+        return ['the container\'s start time (State.StartedAt) is missing']
+    problems = []
+    if not b[1] < started:
+        problems.append(f'the manifest before the start was finished at {before["taken_until"]}, not before the container '
+                        f'started at {container["started_at"]}')
+    if container.get('exited'):
+        if finished is None:
+            problems.append('the container exited, but its end time (State.FinishedAt) is missing')
+        elif not a[0] > finished:
+            problems.append(f'the manifest after the stop was begun at {after["taken_at"]}, not after the container '
+                            f'finished at {container["finished_at"]}')
+    elif not a[0] > started:
+        problems.append(f'the manifest after the start was begun at {after["taken_at"]}, not after the container started '
+                        f'at {container["started_at"]}')
+    return problems
+
+
 # --- verdicts ----------------------------------------------------------------
 def observation_window(time_to_healthy):
     """Seconds each stop scenario is watched: three times the control's cold start plus a minute, within MIN/MAX_WINDOW."""
@@ -241,43 +337,58 @@ def manifest_diff(before, after):
     """How two entry maps ({path relative to the data root: entry}) differ.
 
     removed       paths listed before and absent after;
-    changed       {path: keys}: a file's content or metadata, or a directory replaced (inode), re-moded or re-owned;
+    changed       {path: keys}: a file's content or metadata (ctime_ns listed too when it also changed), or a
+                  directory replaced (inode), re-moded or re-owned;
     added         paths absent before and listed after;
-    dirs_written  directories whose entries changed (size or mtime), which `added` and `removed` explain, or, when
-                  both are empty, an entry created and removed again inside them.
+    dirs_written  directories whose entries changed (size, mtime or link count), which `added` and `removed`
+                  explain, or, when both are empty, an entry created and removed again inside them;
+    touched       entries whose ctime alone changed: something wrote their metadata (a chmod to the same mode, a
+                  chown to the same owner, a utime back to the same time, an xattr) and left every other key as it was.
     """
-    removed, changed, dirs_written = [], {}, []
+    removed, changed, dirs_written, touched = [], {}, [], []
     for path in sorted(before):
         b, a = before[path], after.get(path)
         if a is None:
             removed.append(path)
             continue
+        ctime = b.get(CTIME) != a.get(CTIME)
         if b.get('type') == 'dir' and a.get('type') == 'dir':
-            keys = [k for k in MANIFEST_KEYS if k not in DIR_CONTENT_KEYS and b.get(k) != a.get(k)]
-            if any(b.get(k) != a.get(k) for k in DIR_CONTENT_KEYS):
+            content = any(b.get(k) != a.get(k) for k in DIR_CONTENT_KEYS)
+            if content:
                 dirs_written.append(path)
+            keys = [k for k in MANIFEST_KEYS if k not in DIR_CONTENT_KEYS and k != CTIME and b.get(k) != a.get(k)]
         else:
-            keys = [k for k in MANIFEST_KEYS if b.get(k) != a.get(k)]
+            content = False
+            keys = [k for k in MANIFEST_KEYS if k != CTIME and b.get(k) != a.get(k)]
         if keys:
-            changed[path] = keys
+            changed[path] = keys + ([CTIME] if ctime else [])
+        elif ctime and not content:
+            touched.append(path)
     added = sorted(p for p in after if p not in before)
-    return {'removed': removed, 'changed': changed, 'added': added, 'dirs_written': dirs_written}
+    return {'removed': removed, 'changed': changed, 'added': added, 'dirs_written': dirs_written, 'touched': touched}
 
 
 def preseed_facts(obs):
     """What happened to the pre-seeded data (None when the scenario seeded none): entry counts, whether both manifests
-    were complete and so compared, whether the after manifest was taken while the container still ran, and the
-    manifest_diff when compared."""
+    were complete and taken around the run (their taken_at and taken_until against the container's StartedAt and
+    FinishedAt) and so compared, why not, whether the after manifest was taken while the container still ran, and
+    the manifest_diff when compared."""
     seeded = obs.get('preseed')
     if not isinstance(seeded, dict):
         return None
     before, after = seeded.get('before'), seeded.get('after')
+    complete = manifest_complete(before) and manifest_complete(after)
+    order = taken_around(before, after, obs.get('container')) if complete else []
     out = {'entries_before': len(before['entries']) if manifest_complete(before) else None,
            'entries_after': len(after['entries']) if manifest_complete(after) else None,
-           'compared': manifest_complete(before) and manifest_complete(after),
+           'compared': complete and not order,
+           # why not compared: 'incomplete' (a manifest missing, cut short, or with a listing or read error) or
+           # 'times' (its own times do not show it was taken before the start and after the stop)
+           'not_compared': '' if complete and not order else 'times' if order else 'incomplete',
+           'order_problems': order,
            'after_while_running': bool(seeded.get('after_while_running'))}
     out.update(manifest_diff(before['entries'], after['entries']) if out['compared'] else
-               {'removed': [], 'changed': {}, 'added': [], 'dirs_written': []})
+               {'removed': [], 'changed': {}, 'added': [], 'dirs_written': [], 'touched': []})
     return out
 
 
@@ -293,7 +404,8 @@ def scenario_verdict(spec, obs, control):
                   point, but the container kept running or a stop line is missing. A warning, not a confirmation.
     CONTRADICTED  code-server did not come up, but the documented stop does not hold: a dependent of init-woow
                   started, a path written only after the stop point exists, or something was written inside the
-                  pre-seeded data. Fails the job.
+                  pre-seeded data (an entry added, one created and removed again, or only an entry's ctime changed).
+                  Fails the job.
     REFUTED       a documented stop guarantee does not hold: the watchdog answered or code-server started, init-woow
                   logged 'init-woow: done', the receipt changed, or a pre-seeded file or directory was deleted or
                   changed. Fails the job.
@@ -301,8 +413,11 @@ def scenario_verdict(spec, obs, control):
                   pre-seeded scenario has no complete manifest from before the start.
     INCONCLUSIVE  neither the reset message nor the stop line is in the log (the stop path was not observed), an
                   override scenario's message for its override path is missing (the override did not reach the
-                  helper), or the pre-seeded data was not listed completely after the stop.
+                  helper), or the pre-seeded data was not compared after the stop (a manifest incomplete, or its own
+                  times do not show it was taken before the start and after the stop).
     ERROR         the driver failed for this scenario.
+
+    `spec` may name the compared data (data_name, dirs_name) for the reasons; U2 and U2b compare the data 0.1.21 left.
     """
     if obs.get('error'):
         return _result(ERROR, [f'driver error: {obs["error"]}'], {})
@@ -346,6 +461,7 @@ def scenario_verdict(spec, obs, control):
         return _result(INCONCLUSIVE, [f'the message for the override path ({spec["override"]}) is not in the log, so '
                                       'the WOOW_RESET_RECEIPT override did not reach the helper; not a product verdict'], facts)
     seeded = facts['preseed'] or {}
+    name, dirs = spec.get('data_name', 'pre-seeded data'), spec.get('dirs_name', 'pre-seeded directories')
     refuted = []
     if facts['watchdog_answered']:
         refuted.append(f'the watchdog answered {facts["watchdog_first_answer_s"]} s after docker run')
@@ -356,24 +472,27 @@ def scenario_verdict(spec, obs, control):
     if facts['receipt_change']:
         refuted.append(facts['receipt_change'])
     if seeded.get('removed'):
-        refuted.append('pre-seeded data deleted: ' + ', '.join(seeded['removed']))
+        refuted.append(f'{name} deleted: ' + ', '.join(seeded['removed']))
     if seeded.get('changed'):
-        refuted.append('pre-seeded data changed: ' + '; '.join(f'{p} ({", ".join(k)})' for p, k in seeded['changed'].items()))
+        refuted.append(f'{name} changed: ' + '; '.join(f'{p} ({", ".join(k)})' for p, k in seeded['changed'].items()))
     contradicted = []
     if facts['dependents_started']:
         contradicted.append('dependents of init-woow started: ' + ', '.join(facts['dependents_started']))
     if facts['footprints_present']:
         contradicted.append('written after the stop point: ' + ', '.join(facts['footprints_present']))
     if seeded.get('added'):
-        contradicted.append('written inside the pre-seeded data: ' + ', '.join(seeded['added']))
+        contradicted.append(f'written inside the {name}: ' + ', '.join(seeded['added']))
     elif seeded.get('dirs_written') and not seeded.get('removed'):
-        contradicted.append('entries of pre-seeded directories changed (created and removed again): '
-                            + ', '.join(seeded['dirs_written']))
+        contradicted.append(f'entries of {dirs} changed (created and removed again): ' + ', '.join(seeded['dirs_written']))
+    if seeded.get('touched'):
+        contradicted.append(f'metadata of {name} written (only the ctime changed: a chmod, chown, utime or xattr '
+                            'write that left the rest as it was): ' + ', '.join(seeded['touched']))
     if refuted:
         return _result(REFUTED, refuted + contradicted, facts)
     if spec.get('preseed') and not seeded.get('compared'):
-        return _result(INCONCLUSIVE, ['the pre-seeded data was not listed completely after the stop, so it was not '
-                                      'compared; not a product verdict'], facts)
+        why = ('; '.join(seeded.get('order_problems') or []) if seeded.get('not_compared') == 'times' else
+               'a manifest is missing or incomplete: cut short, or a listing or read error')
+        return _result(INCONCLUSIVE, [f'the {name} was not compared after the stop ({why}); not a product verdict'], facts)
     if not facts['trigger_line'] and not facts['stop_line']:
         return _result(INCONCLUSIVE, ['neither the expected reset_pi_state message nor init-woow\'s stop line is in the '
                                       'log: the stop path was not observed'], facts)
@@ -385,7 +504,7 @@ def scenario_verdict(spec, obs, control):
     if not facts['exited']:
         partial.append(f'the container kept running for the whole {facts["window_s"]} s window')
         if spec.get('preseed'):
-            partial.append('the pre-seeded data was compared while the container still ran')
+            partial.append(f'the {name} was compared while the container still ran')
     if contradicted:
         return _result(CONTRADICTED, contradicted + partial, facts)
     return _result(PARTIAL if partial else CONFIRMED, partial, facts)
@@ -393,6 +512,185 @@ def scenario_verdict(spec, obs, control):
 
 def _result(verdict, reasons, facts):
     return {'verdict': verdict, 'reasons': reasons, 'facts': facts}
+
+
+# --- the upgrade scenarios ---------------------------------------------------
+def options_saves(requests):
+    """The statuses the mock answered to the add-on's POST /addons/self/options, in order (requests: its log lines)."""
+    return [int(m[1]) for line in requests or [] if (m := OPTIONS_SAVE.match(line.strip()))]
+
+
+def seed_kept(before, after, dirs, files):
+    """(problems, dir_changes) of the pre-seeded paths between two manifests' entries.
+
+    problems     a pre-seeded file missing, or not the same file in every key (content, inode, mode, owner, size,
+                 mtime, link count, ctime); a pre-seeded directory missing, or not the same directory (type, inode).
+    dir_changes  {directory: keys} of a kept directory: a normal start may change its mode, owner, times, size and
+                 link count (pi-seed's `cp -a` of its skeleton gives an existing directory the skeleton's attributes,
+                 init-woow runs `chmod 700`). Reported, not judged.
+    """
+    problems, dir_changes = [], {}
+    for path in sorted(files):
+        b, a = before.get(path) or {}, after.get(path)
+        keys = [k for k in MANIFEST_KEYS if a is not None and b.get(k) != a.get(k)]
+        if a is None:
+            problems.append(f'{path} deleted')
+        elif keys:
+            problems.append(f'{path} changed ({", ".join(keys)})')
+    for path in sorted(dirs):
+        b, a = before.get(path) or {}, after.get(path)
+        if a is None:
+            problems.append(f'{path} deleted')
+        elif a.get('type') != 'dir' or a.get('ino') != b.get('ino'):
+            problems.append(f'{path} replaced (now {a.get("type")}, inode {b.get("ino")} -> {a.get("ino")})')
+        elif keys := [k for k in MANIFEST_KEYS if b.get(k) != a.get(k)]:
+            dir_changes[path] = keys
+    return problems, dir_changes
+
+
+def normal_start_writes(before, after):
+    """Which of NORMAL_START_WRITES a start wrote between two manifests' entries: absent before and present after, or
+    present both times with another inode, mtime or ctime."""
+    return [p for p in NORMAL_START_WRITES if after.get(p) is not None and (
+        before.get(p) is None or any(before[p].get(k) != after[p].get(k) for k in ('ino', 'mtime_ns', CTIME)))]
+
+
+def receipt_text(read):
+    """The receipt's content as the mock read it (READ_SCRIPT output), or None."""
+    try:
+        return base64.b64decode((read or {}).get('content_b64') or '', validate=True).decode('utf-8')
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
+    """The verdict of an upgrade scenario, with the reasons and the facts: the released 0.1.21, then this run's
+    0.1.22, on the same data root (spec['upgrade']: 'prevent' for U1, 'stuck' for U2 and U2b). Three manifests of the
+    whole data root and /share (UPGRADE_ROOTS): before_old (the last step before 0.1.21's docker run), after_old
+    (0.1.21 stopped; the last step before 0.1.22's docker run) and after_new (0.1.22 exited or stopped).
+    `seed_dirs`, `seed_files`: the pre-seeded paths.
+
+    INVALID       the setup was not as the scenario says, or there is no complete, timed manifest from before 0.1.21.
+    INCONCLUSIVE  comes before any product verdict, because the scenario did not test what it claims: a later
+                  manifest is missing or incomplete, or its own times do not bracket the runs; 0.1.21 did not start
+                  under the mock, or did not log exactly the reset line its released code logs on this path, or not
+                  'init-woow: done'; U1: the manifests do not show a normal start's own writes (NORMAL_START_WRITES)
+                  across each start; U2, U2b: 0.1.21 did not reach its options save or the mock did not reject it,
+                  0.1.21 left no receipt in its own format, or it did not delete the pre-seeded files (the positive
+                  control: the released reset deletes them).
+    U1            CONFIRMED when 0.1.21 removed the receipt, every pre-seeded file is the same file in every key after
+                  both starts and every pre-seeded directory the same directory, there is no receipt after 0.1.22,
+                  and 0.1.22 started as S0 does (control_verdict); REFUTED otherwise.
+    U2, U2b       0.1.22's run judged as a pre-seeded stop scenario (scenario_verdict) on the data 0.1.21 left: the
+                  whole data root and /share compared key by key, the receipt included.
+    """
+    if obs.get('error'):
+        return _result(ERROR, [f'driver error: {obs["error"]}'], {})
+    if obs.get('precondition_errors'):
+        return _result(INVALID, list(obs['precondition_errors']), {})
+    manifests = obs.get('manifests') or {}
+    m0, m1, m2 = (manifests.get(k) for k in ('before_old', 'after_old', 'after_new'))
+    if not manifest_complete(m0) or manifest_times(m0) is None:
+        return _result(INVALID, ['no complete, timed manifest of the data from before 0.1.21 started'], {})
+    stuck = spec.get('upgrade') == 'stuck'
+    old, new = obs.get('old') or {}, obs.get('new') or {}
+    e0 = m0['entries']
+    e1 = m1['entries'] if manifest_complete(m1) else None
+    e2 = m2['entries'] if manifest_complete(m2) else None
+    doubts, refuted = [], []
+    if e1 is None:
+        doubts.append('the manifest after 0.1.21 stopped is missing or incomplete')
+    else:
+        doubts += [f'0.1.21: {p}' for p in taken_around(m0, m1, old.get('container'))]
+    if e2 is None:
+        doubts.append('the manifest after 0.1.22 is missing or incomplete')
+    elif e1 is not None and not stuck:  # U2 and U2b: scenario_verdict checks these times
+        doubts += [f'0.1.22: {p}' for p in taken_around(m1, m2, new.get('container'))]
+
+    # 0.1.21's run
+    old_log = analyze_log(old.get('log', ''))
+    reset_lines = [message(line) for line in old_log['lines'] if message(line).startswith(OLD_RESET_PREFIX)]
+    expected = OLD_REVERT_FAILED_LINE if stuck else OLD_CLEARED_LINE
+    saves = options_saves(old.get('requests'))
+    receipt = (e1 or {}).get(RECEIPT_PATH)
+    old_facts = {'started': bool(old.get('started')), 'time_to_healthy_s': old.get('time_to_healthy_s'),
+                 'done_line': old_log['done_line'], 'reset_lines': reset_lines, 'reset_line_expected': reset_lines == [expected],
+                 'options_saves': saves, 'receipt': receipt, 'receipt_content': None, 'seed_problems': [],
+                 'seed_dir_changes': {}, 'seed_survivors': [], 'normal_start_writes': []}
+    if not old.get('started'):
+        doubts.append(f'0.1.21 did not start under the mock ({old.get("detail") or "not run"})')
+    if not old_log['done_line']:
+        doubts.append(f'0.1.21 did not log {DONE_LINE!r}')
+    if reset_lines != [expected]:
+        doubts.append(f'0.1.21 logged the reset lines {reset_lines!r}, not exactly {expected!r}')
+    if e1 is not None:
+        old_facts['normal_start_writes'] = normal_start_writes(e0, e1)
+        missing = [p for p in NORMAL_START_WRITES if p not in old_facts['normal_start_writes']]
+        if missing:
+            doubts.append('the manifests do not show 0.1.21\'s normal start writing ' + ', '.join(missing))
+    if stuck:
+        if not saves or 200 in saves:
+            doubts.append(f'0.1.21\'s options save was not rejected by the mock (answers {saves or "none"}): the receipt '
+                          'did not come from the "could NOT turn the option off" path')
+        content = receipt_text(old.get('receipt_read'))
+        old_facts['receipt_content'] = content
+        if e1 is not None and (receipt is None or receipt.get('type') != 'file'):
+            doubts.append('0.1.21 left no receipt file, so the stuck state was not produced')
+        elif e1 is not None and ((old.get('receipt_read') or {}).get('sha256') != receipt.get('sha256') or content is None
+                                 or not RECEIPT_021_FORMAT.fullmatch(content)):
+            doubts.append(f'the receipt 0.1.21 left is not in its own format (date -u +%Y-%m-%dT%H:%M:%SZ and a newline) '
+                          f'or not the file the manifest lists: {content!r}')
+        if e1 is not None:
+            old_facts['seed_survivors'] = [p for p in sorted(seed_files) if e1.get(p) is not None and all(
+                e1[p].get(k) == e0.get(p, {}).get(k) for k in ('type', 'ino', 'sha256'))]
+            if old_facts['seed_survivors']:
+                doubts.append('the released 0.1.21 did not delete the pre-seeded files (the positive control failed): '
+                              + ', '.join(old_facts['seed_survivors']))
+    else:
+        if saves:
+            doubts.append(f'0.1.21 saved the options although the option was off (answers {saves})')
+        if e1 is not None:
+            if receipt is not None:
+                refuted.append('0.1.21 did not remove the receipt with the option off')
+            old_facts['seed_problems'], old_facts['seed_dir_changes'] = seed_kept(e0, e1, seed_dirs, seed_files)
+            refuted += [f'0.1.21: pre-seeded {p}' for p in old_facts['seed_problems']]
+
+    # 0.1.22's run
+    if stuck:
+        result = None
+        if e1 is not None and e2 is not None:
+            stop = {'log': new.get('log', ''), 'watchdog': new.get('watchdog') or {}, 'container': new.get('container') or {},
+                    'services_polled_up': new.get('services_polled_up') or [], 'footprints': {},
+                    'receipt': {'before': e1.get(RECEIPT_PATH), 'after': e2.get(RECEIPT_PATH)},
+                    'preseed': {'roots': list(UPGRADE_ROOTS), 'before': m1, 'after': m2,
+                                'after_while_running': bool(new.get('after_while_running'))}}
+            result = scenario_verdict({'id': spec['id'], 'trigger': spec['trigger'], 'preseed': True,
+                                       'data_name': 'data 0.1.21 left', 'dirs_name': 'directories 0.1.21 left'}, stop, control)
+        facts = {'old': old_facts, 'new': (result or {}).get('facts') or {}}
+        if doubts:
+            return _result(INCONCLUSIVE, doubts + ((result or {}).get('reasons') or []), facts)
+        return _result(result['verdict'], result['reasons'], facts)
+    started = control_verdict({'log': new.get('log', ''), 'started': new.get('started'), 'detail': new.get('detail'),
+                               'time_to_healthy_s': new.get('time_to_healthy_s'), 'footprints': new.get('footprints'),
+                               'container': new.get('container')})
+    new_facts = {'started': started['verdict'] == CONTROL_OK, 'time_to_healthy_s': new.get('time_to_healthy_s'),
+                 'done_line': started['done_line'], 'dependents_started': started['dependents_started'],
+                 'receipt': (e2 or {}).get(RECEIPT_PATH), 'seed_problems': [], 'seed_dir_changes': {}, 'normal_start_writes': []}
+    if started['verdict'] != CONTROL_OK:
+        refuted.append('0.1.22 did not start normally on the data 0.1.21 left: ' + '; '.join(started['reasons']))
+    if e1 is not None and e2 is not None:
+        if new_facts['receipt'] is not None:
+            refuted.append('a receipt exists after 0.1.22')
+        new_facts['seed_problems'], new_facts['seed_dir_changes'] = seed_kept(e1, e2, seed_dirs, seed_files)
+        refuted += [f'0.1.22: pre-seeded {p}' for p in new_facts['seed_problems']]
+        new_facts['normal_start_writes'] = normal_start_writes(e1, e2)
+        missing = [p for p in NORMAL_START_WRITES if p not in new_facts['normal_start_writes']]
+        if missing and started['verdict'] == CONTROL_OK:
+            doubts.append('the manifests do not show 0.1.22\'s normal start writing ' + ', '.join(missing))
+    facts = {'old': old_facts, 'new': new_facts}
+    if doubts:
+        return _result(INCONCLUSIVE, doubts + refuted, facts)
+    return _result(REFUTED if refuted else CONFIRMED, refuted, facts)
 
 
 def overall(control, results):
@@ -406,7 +704,8 @@ def overall(control, results):
         return 1, 'REFUTED: the stop path does not hold on this image'
     if CONTRADICTED in verdicts:
         return 1, ('CONTRADICTED: code-server stayed down, but the stop did not hold as documented (a dependent of '
-                   'init-woow started, or a path written after the stop point exists; see the reasons)')
+                   'init-woow started, a path written after the stop point exists, or something was written inside the '
+                   'compared data; see the reasons)')
     if any(v in HARNESS for v in verdicts):
         return 2, 'harness problem: a scenario did not test what it claims (see its reasons); not a product verdict'
     if PARTIAL in verdicts:
@@ -420,9 +719,11 @@ def preseed_cell(seeded):
     if not seeded:
         return 'none seeded'
     if not seeded.get('compared'):
-        return 'NOT compared (a manifest is incomplete)'
+        return ('NOT compared (a manifest was not taken around the run)' if seeded.get('not_compared') == 'times' else
+                'NOT compared (a manifest is incomplete)')
     counts = [f'{n} {what}' for n, what in ((len(seeded['removed']), 'deleted'), (len(seeded['changed']), 'changed'),
-                                            (len(seeded['added']), 'added')) if n]
+                                            (len(seeded['added']), 'added'),
+                                            (len(seeded.get('touched') or []), 'metadata written')) if n]
     if not counts and seeded.get('dirs_written'):
         counts = [f'{len(seeded["dirs_written"])} directories written']
     text = ', '.join(counts) if counts else f'unchanged ({seeded["entries_before"]} entries)'
@@ -460,4 +761,50 @@ def summary_table(control, rows, window):
     out.append('')
     out.append(f'The stop scenarios were each watched for up to {window} s from docker run (derived from S0) or until '
                'the container exited.' if window else 'The stop scenarios were not run.')
+    return out
+
+
+def upgrade_table(rows):
+    """Markdown lines: one row per upgrade scenario (U1, U2, U2b)."""
+    out = ['| scenario | verdict | 0.1.21: start / reset line / options save | after 0.1.21: receipt / pre-seeded files | '
+           '0.1.22 | across 0.1.22 |', '|---|---|---|---|---|---|']
+    for row in rows:
+        f = row.get('facts') or {}
+        o, n = f.get('old') or {}, f.get('new') or {}
+        if not o:
+            out.append(f'| {row["id"]} {row["title"]} | {row["verdict"]} | | | | |')
+            continue
+        start = (f'healthy after {o["time_to_healthy_s"]} s' if o.get('time_to_healthy_s') is not None else 'started') \
+            if o.get('started') else 'NOT started'
+        saves = ', '.join(str(s) for s in o.get('options_saves') or []) or 'none'
+        receipt = o.get('receipt')
+        receipt_cell = 'absent' if receipt is None else (
+            f'{receipt.get("type")} of {receipt.get("size")} bytes' + (f' {o["receipt_content"].strip()!r}'
+                                                                       if o.get('receipt_content') else ''))
+        if 'seed_survivors' in o and row.get('upgrade') == 'stuck':
+            seed = f'{len(o["seed_survivors"])} survived' if o['seed_survivors'] else 'all deleted or replaced'
+        else:
+            seed = f'{len(o.get("seed_problems") or [])} deleted or changed' if o.get('seed_problems') else 'kept'
+        if row.get('upgrade') == 'stuck':
+            if 'trigger_line' in n:
+                yn = lambda b: 'yes' if b else 'no'
+                container = (f'exited {n["exit_code"]} after {n.get("runtime_s") or n.get("exited_after_s")} s' if n.get('exited')
+                             else f'still running after {n.get("observed_s") or n.get("window_s")} s')
+                new_cell = (f'reset message / stop line / no done: {yn(n["trigger_line"])} / {yn(n["stop_line"])} / '
+                            f'{yn(not n["done_line"])}; {container}')
+                across = f'{preseed_cell(n.get("preseed"))}; receipt {n.get("receipt_change") or "unchanged"}'
+            else:
+                new_cell, across = 'not judged', 'not compared'
+        else:
+            new_cell = ((f'healthy after {n["time_to_healthy_s"]} s, done logged' if n.get('started') else 'did NOT start normally')
+                        if n else 'not judged')
+            across = (f'receipt {"PRESENT" if n.get("receipt") else "absent"}; pre-seeded files '
+                      f'{"kept" if not n.get("seed_problems") else str(len(n["seed_problems"])) + " deleted or changed"}; '
+                      f'normal-start writes seen: {", ".join(n.get("normal_start_writes") or []) or "none"}') if n else 'not compared'
+        out.append(f'| {row["id"]} {row["title"]} | {row["verdict"]} | {start} / '
+                   f'{"expected" if o.get("reset_line_expected") else "NOT as released"} / {saves} | {receipt_cell} / {seed} | '
+                   f'{new_cell} | {across} |')
+    out.append('')
+    out.append('Each upgrade scenario runs the released 0.1.21 image (pinned by digest) and then this run\'s image on the '
+               'same data directories; the manifests cover the whole data root and /share.')
     return out
