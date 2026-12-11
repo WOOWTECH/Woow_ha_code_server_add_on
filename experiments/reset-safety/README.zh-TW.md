@@ -2,7 +2,7 @@
 
 這裡只有合成測試與模型：不部署、不執行真 reset。add-on 0.1.22 停用了 0.1.21（#38）的一次性 reset；本目錄是這個變更的測試，以及一個不接產品的模型。0.1.22 對 `PARITY_CONTRACT.md` 只改 reset 相關的六處：開頭新增的 HA 限制引言、開頭 `GATE` 說明改成「目前沒有目標提供」、§3 reset 列的 HA 儲存格、§3 reset 段落的 Status、§9 1.5 的 HA reset 條目，以及 §9 1.5 Status 裡 HA 的條件（改成「HA reset 重新啟用並發布」）；其餘內容與 0.1.21 相同。
 
-0.1.22 刻意**停用 reset 功能**：布林 true、選項讀取失敗／非法、存在舊 receipt、receipt 查詢出錯或父目錄不可用均停止啟動；false 時僅在兩輪絕對路徑及固定目錄描述符相對路徑均回 ENOENT、父目錄身分核對一致後允許繼續。seed 前再次檢查。helper 不刪檔、不清 receipt、不呼叫 Supervisor；init 明確檢查結果並在 seed 之前退出。這不提供未知狀態的自動復原程序，不會宣稱既有 reset contract 已達成。不能據此推斷舊映像、外部 writer、外部資料或 restore 已受保護，也不能證明沒有舊版曾發生部分刪除；缺 receipt 不證明沒有歷史中斷。`bashio` 的真實錯誤/回傳契約、目錄權限語意及 s6 行為仍待隔離實機驗證。seed 前的檢查不是鎖：其後 receipt 仍可能出現，Supervisor 選項也可能 false→true；合成反例確認仍可進入假 seed（見下方最後檢查只做偵測）。沒有跨程序或不合作 writer 的強制邊界，不能宣稱這些競態已解。
+0.1.22 刻意**停用 reset 功能**：布林 true、選項讀取失敗／非法、存在舊 receipt、receipt 查詢出錯或父目錄不可用，均讓 init-woow 以非零碼結束，預期因此停止啟動（見下方「停止」的說明）；false 時僅在兩輪絕對路徑及固定目錄描述符相對路徑均回 ENOENT、父目錄身分核對一致後允許繼續。seed 前再次檢查。helper 不刪檔、不清 receipt、不呼叫 Supervisor；init 明確檢查結果並在 seed 之前退出。這不提供未知狀態的自動復原程序，不會宣稱既有 reset contract 已達成。不能據此推斷舊映像、外部 writer、外部資料或 restore 已受保護，也不能證明沒有舊版曾發生部分刪除；缺 receipt 不證明沒有歷史中斷。`bashio` 的真實錯誤/回傳契約、目錄權限語意及 s6 行為仍待隔離實機驗證。seed 前的檢查不是鎖：其後 receipt 仍可能出現，Supervisor 選項也可能 false→true；合成反例確認仍可進入假 seed（見下方最後檢查只做偵測）。沒有跨程序或不合作 writer 的強制邊界，不能宣稱這些競態已解。
 
 `model.py` 是**不接產品**的純合成狀態機：假 oracle 必須事先可信地授權唯一請求，並提供不可回滾、跨重啟、原子且排他的持久狀態；這些能力本 repo 尚未實作。它先保留 `reserved` 才嘗試 intent，在寫 ack 前保留 `ack-pending`；故障、被中斷、假記錄與重啟不自動重播，且 ack 後重新執行保守回 unknown。fake store 的同步故障是模擬，fake Supervisor 是記憶體物件；這不驗證真 fsync、斷電、身份認證、跨還原、併發鎖、其他選項的 CAS 或 exactly-once。布林無可信 request ID，真實 unknown 要如何恢復仍待 owner 決策。
 
@@ -20,7 +20,7 @@
 
 「停止」在測試裡的意思是 init-woow 以非零碼結束、沒有印出 done。s6-rc 文件寫「oneshot 失敗時不啟動依賴它的服務」，debian-base `Dockerfile:17` 設 `S6_BEHAVIOUR_IF_STAGE2_FAILS=2`；這兩件事**都沒有在建好的映像上開機驗證**，而且不依賴 init-woow 的服務（nginx-direct、init-mysql、init-mosquitto）仍可能啟動。
 
-**這是服務啟動前的偵測，不是預防**：最後檢查前 seed 已寫的檔案保留；最後檢查之後才建立的 receipt，本次啟動不會發現，下一次啟動在 workspace 與 seed 前停止。「晚到 receipt 必須阻止 seed 寫入」這個性質**仍未達成**。測試鉤子是在固定時點執行的合成 writer，不是真並行程序。`test_receipt_eio.py` 另以 strace 只在第三次（最後）檢查注入 EIO；`tests/reset-pi-state.sh`（CI 步驟會呼叫）也會跑它。strace 不存在或無法 ptrace／注入時，整個檔案的測試會**顯示為 skipped 並附原因**（環境變數 `GITHUB_ACTIONS=true` 時另在 stderr 寫一行 `::warning`，Actions 是否把它顯示為警告未驗證）；skip 不等於通過，前置檢查通過後 trace 沒有 `(INJECTED)` 仍是失敗。GitHub `ubuntu-latest` 是否預裝 strace 未查證，所以 CI 綠燈可能含這個 skip。
+**這是服務啟動前的偵測，不是預防**：最後檢查前 seed 已寫的檔案保留；最後檢查之後才建立的 receipt，本次啟動不會發現，下一次啟動在 workspace 與 seed 前停止。「晚到 receipt 必須阻止 seed 寫入」這個性質**仍未達成**。測試鉤子是在固定時點執行的合成 writer，不是真並行程序。`test_receipt_eio.py` 另以 strace 只在第三次（最後）檢查注入 EIO；`tests/reset-pi-state.sh`（CI 步驟會呼叫）也會跑它。strace 不存在或無法 ptrace／注入時，整個檔案的測試會**顯示為 skipped 並附原因**（環境變數 `GITHUB_ACTIONS=true` 時另在 stderr 寫一行 `::warning`，Actions 是否把它顯示為警告未驗證）；skip 不等於通過，前置檢查通過後 trace 沒有 `(INJECTED)` 仍是失敗。本變更在 GitHub Actions 的一次執行（PR #41，run 48794361929 的 `Verify shared-file hashes` job；`ubuntu-latest` 那次給的是 runner 映像 `ubuntu-26.04` 版本 `20261129.15.1`）日誌裡，兩個 EIO 測試都是 `ok`，`Ran 2 tests` 之後是 `OK`，沒有 skipped，也沒有本檔的 `::warning`；依上面前置檢查的寫法，這表示那次的 runner 上 strace 能追蹤並注入。這只是那一次、那個映像版本的事實：`ubuntu-latest` 會換映像，之後的執行仍可能 skip，所以 CI 綠燈本身不代表 EIO 測試有跑，要看日誌。
 
 `test_product_guard.py` 的 `test_change_after_preseed_recheck_is_not_a_lock` 只執行第一、二次檢查，從不執行 init-woow 的最後（第三次）檢查；它釘的是「第二次檢查之後的變化照樣進到假 seed」。最後檢查之後的 receipt 由 `test_final_guard.py` 的 `test_receipt_after_final_check_is_seen_only_by_next_start` 釘住。讀產品檔的五個測試檔（`test_writer_contract.py`、`test_final_guard.py`、`test_receipt_eio.py`、`test_product_guard.py`、`test_receipt_probe_unit.py`）都接受 `HA_RESET_SOURCE_ROOT`，可以拿同一份測試檔去測另一棵匯出的來源樹。
 
@@ -30,7 +30,7 @@
 2. 選項那一臂讀 bashio 快取，看不到啟動途中的變更（見上）。若快取目錄不可用、每次都打 API，最後檢查會多一次 Supervisor 讀取，暫時性失敗會讓整次啟動停止（fail-closed，不是放寬）。
 3. 降版或還原回 0.1.21 會帶回 0.1.21 的 reset：選項為 false 時刪掉 0.1.22 保留的 receipt（`v0.1.21` 的 `woow-reset-pi-state:86-93`），選項為 true 且沒有 receipt 時刪除 `/data/pi-agent` 與 `/data/claude`（同檔 `:103`）。0.1.22 的「receipt 原樣保留」只在 0.1.22 的程式碼執行時成立。
 4. 被檢查停止的啟動沒有已文件化的 receipt 恢復程序（需 owner 決定）；而且 `init_commands` 那時預期不會執行，不能拿來恢復（0.1.21 及更早版本沒有這條相依邊，它可能與 init-woow 並行執行，雖然不可靠）。
-5. 最直接受影響的是從 0.1.21 升級、receipt 還在的使用者（0.1.21 在 reset 已執行、但選項關不掉時會留下 receipt）：每次啟動都會停下，選項關掉之後也一樣。Supervisor 的 watchdog 若在這種停止後重新啟動 add-on，預期每次都會在第一次檢查就停下；watchdog 是否重試、重試幾次都未驗證。
+5. 最直接受影響的是從 0.1.21 升級、receipt 還在的使用者（0.1.21 在 reset 已執行、但選項關不掉時會留下 receipt）：預期每次啟動都會停下，選項關掉之後也一樣。Supervisor 的 watchdog 若在這種停止後重新啟動 add-on，預期每次都會在第一次檢查就停下；watchdog 是否重試、重試幾次都未驗證。
 6. `init-user` 現在在 init-woow 之後讀 `with-contenv` 環境，`packages` 的 `apt-get` 與 `init_commands` 的 `eval`（root、帶 `SUPERVISOR_TOKEN`）看得到 init-woow 發布的環境，包括步驟 1 的使用者 `env_vars`，以及步驟 8 的 `PI_*`、`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`DISABLE_AUTOUPDATER` 與設定了 `anthropic_api_key` 時的 `ANTHROPIC_API_KEY`。code-server 終端機本來就拿得到這些值，不是新的權限，但屬行為改變。
 7. 使用者若依賴 `init_commands` 先於 init-woow 執行（例如先建立 init-woow 要用的東西），順序改了；repo 內未發現這類依賴，使用者端未知。啟動時間增加未量測。
 8. s6 停止語意、新標記是否被 s6-rc-compile 採用、真 bashio 版本與快取行為，都沒有在建好的映像上驗證；上游服務表是寫死常數（見上）。
