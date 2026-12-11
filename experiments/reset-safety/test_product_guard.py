@@ -49,6 +49,26 @@ class ProductGuard(unittest.TestCase):
         r=self.run_helper('false'); self.assertEqual(r.returncode,0); self.assertEqual(r.stdout.strip(),'idle'); self.assert_no_effect()
         for arg in ('','True','garbage'):
             r=self.run_helper(arg); self.assertNotEqual(r.returncode,0); self.assert_no_effect()
+    def test_every_stop_prints_a_reset_pi_state_line_on_stderr(self):
+        # init-woow's stop line says "the reset_pi_state message above gives the
+        # reason", so every exit 1 or 2 of the helper must print that message.
+        cases = [('true','absent',1), ('true','file',1), ('false','file',1), ('false','symlink',1),
+                 ('false','missing-parent',1), ('','absent',2), ('True','absent',2), ('garbage','absent',2)]
+        for arg, receipt, code in cases:
+            with self.subTest(arg=arg, receipt=receipt):
+                saved = self.env['WOOW_RESET_RECEIPT']
+                if receipt == 'file': self.receipt.write_text('synthetic-old')
+                elif receipt == 'symlink': self.receipt.symlink_to(self.data/'missing')
+                elif receipt == 'missing-parent': self.env['WOOW_RESET_RECEIPT'] = str(self.root/'missing-parent'/'receipt')
+                try:
+                    r = self.run_helper(arg)
+                finally:
+                    self.env['WOOW_RESET_RECEIPT'] = saved
+                    if self.receipt.is_symlink() or self.receipt.exists(): self.receipt.unlink()
+                self.assertEqual(r.returncode, code); self.assertNotIn('idle', r.stdout)
+                self.assertTrue([l for l in r.stderr.splitlines() if l.startswith('reset_pi_state: ')],
+                                f'exit {r.returncode} without a reset_pi_state: line on stderr: {r.stderr!r}')
+                self.assert_no_effect()
     def run_init_fragment(self, value, config_fail=False, helper=None):
         source = INIT.read_text(); start=source.index('# --- 3. reset_pi_state'); end=source.index('# --- 4. Workspace dir',start)
         fragment=source[start:end].replace('/usr/local/bin/woow-reset-pi-state', '"$TEST_HELPER"')

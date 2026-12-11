@@ -7,6 +7,17 @@ in the image that touches /data or runs user commands starts only after
 init-woow has finished. It says nothing about writers outside the add-on
 (host root, other add-ons or containers, Supervisor, restore).
 
+The two rootfs scans (who names the receipt, recursive deletes) read this
+repository's own files under rootfs/. In a git work tree that is git ls-files:
+tracked files plus untracked files that the repository's .gitignore files do
+not ignore. In an export without .git (git archive) it is every file under
+rootfs/ except directories named node_modules; that pruning is used only
+while .gitignore ignores node_modules, and in a work tree no tracked rootfs
+file may lie under one (test_rootfs_scan_skips_only_ignored_install_output).
+Third-party packages that the build installs there (npm ci into
+rootfs/opt/woow-agent-tools/node_modules, in CI before this test and in the
+image) are out of scope of this source contract.
+
 The upstream half of the s6 graph is the hard-coded UPSTREAM table below, not
 read from the image: the test reads only this repository, so it does not
 notice an upstream change behind the same base-image tag (the image is pinned
@@ -17,6 +28,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -60,13 +72,70 @@ PINNED_BUILD_FROM = {
 TOUCHES = re.compile(r'/data|pi-agent|PI_AGENT|/usr/local/bin/|\bnode\b|python|eval|reset_pi_state|\.woow-reset')
 
 
-def rootfs_texts(root):
+# Build-time npm installs (git-ignored); the only directories the export walk skips.
+INSTALL_DIR = 'node_modules'
+# .gitignore lines that ignore node_modules at every depth.
+IGNORES_INSTALL_DIR = {'node_modules', 'node_modules/', '**/node_modules', '**/node_modules/'}
+
+
+def is_git_work_tree(root):
+    return (root / '.git').exists()
+
+
+def git(root, *args):
+    # GIT_DIR, GIT_INDEX_FILE etc. (set inside git hooks) would point git away from root.
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    return subprocess.run(['git', '-C', str(root), *args], env=env, capture_output=True, timeout=120)
+
+
+def git_rootfs_paths(root, *which):
+    r = git(root, 'ls-files', '-z', *which, '--', 'rootfs')
+    if r.returncode != 0:
+        raise AssertionError(f'git ls-files failed in {root}: {r.stderr.decode("utf-8", "replace").strip()}')
+    return sorted({p for p in r.stdout.decode('utf-8', 'surrogateescape').split('\0') if p})
+
+
+def install_dir_problems(root):
+    """Ways skipping node_modules could hide a file of this repository."""
+    problems = []
+    top = root / '.gitignore'
+    lines = [l.strip() for l in top.read_text().splitlines()] if top.is_file() else []
+    if not IGNORES_INSTALL_DIR & set(lines):
+        problems.append('.gitignore does not ignore node_modules at every depth')
+    ignore_files = [top] if top.is_file() else []
     for dirpath, dirnames, filenames in os.walk(root / 'rootfs'):
-        for name in filenames:
-            p = Path(dirpath) / name
-            if p.is_symlink() or not p.is_file():
-                continue
-            yield p.relative_to(root).as_posix(), p.read_bytes().decode('utf-8', 'replace')
+        dirnames[:] = [d for d in dirnames if d != INSTALL_DIR]
+        ignore_files += [Path(dirpath) / '.gitignore'] if '.gitignore' in filenames else []
+    for f in ignore_files:
+        if any(l.strip().startswith('!') and INSTALL_DIR in l for l in f.read_text().splitlines()):
+            problems.append(f'{f.relative_to(root).as_posix()} re-includes a node_modules path')
+    if is_git_work_tree(root):
+        tracked = [p for p in git_rootfs_paths(root, '--cached') if INSTALL_DIR in p.split('/')]
+        if tracked:
+            problems.append(f'tracked rootfs files under node_modules: {tracked}')
+    return problems
+
+
+def rootfs_files(root):
+    """This repository's own files under rootfs/, as sorted relative POSIX paths."""
+    if is_git_work_tree(root):
+        return git_rootfs_paths(root, '--cached', '--others', '--exclude-per-directory=.gitignore')
+    problems = install_dir_problems(root)
+    if problems:
+        raise AssertionError('cannot skip node_modules: ' + '; '.join(problems))
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root / 'rootfs'):
+        dirnames[:] = [d for d in dirnames if d != INSTALL_DIR]
+        found += [(Path(dirpath) / name).relative_to(root).as_posix() for name in filenames]
+    return sorted(found)
+
+
+def rootfs_texts(root):
+    for rel in rootfs_files(root):
+        p = root / rel
+        if p.is_symlink() or not p.is_file():
+            continue
+        yield rel, p.read_bytes().decode('utf-8', 'replace')
 
 
 def snapshot(top):
@@ -127,6 +196,41 @@ class WriterContract(unittest.TestCase):
         hits = {(rel, line.strip()) for rel, text in rootfs_texts(ROOT) for line in text.splitlines()
                 if RECURSIVE_DELETE.search(line) and not line.lstrip().startswith('#')}
         self.assertEqual(hits, set(REVIEWED_RECURSIVE_DELETES))
+
+    def test_rootfs_scan_skips_only_ignored_install_output(self):
+        # The scans skip build-time npm installs; that must never hide a file of
+        # this repository.
+        self.assertEqual(install_dir_problems(ROOT), [])
+        files = rootfs_files(ROOT)
+        self.assertIn(HELPER_REL, files)
+        self.assertEqual([p for p in files if INSTALL_DIR in p.split('/')], [])
+
+    def synthetic_tree(self, root):
+        own, dep = 'rootfs/usr/bin/own-tool', 'rootfs/opt/tools/node_modules/pkg/index.js'
+        for rel, text in ((own, 'rm -rf "$x"\n'), (dep, "rimraf('x')\n"), ('.gitignore', 'node_modules\n')):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        return own, dep
+
+    def test_export_scan_scope_on_a_synthetic_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); own, dep = self.synthetic_tree(root)
+            self.assertEqual(rootfs_files(root), [own])
+            for gitignore in ('dist\n', 'node_modules\n!rootfs/opt/tools/node_modules/\n'):
+                with self.subTest(gitignore=gitignore):
+                    (root / '.gitignore').write_text(gitignore)
+                    self.assertRaises(AssertionError, rootfs_files, root)
+
+    @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
+    def test_work_tree_scan_scope_on_a_synthetic_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); own, dep = self.synthetic_tree(root)
+            self.assertEqual(git(root, 'init', '-q').returncode, 0)
+            # A new, untracked own file is scanned; the ignored install is not.
+            self.assertEqual((rootfs_files(root), install_dir_problems(root)), ([own], []))
+            self.assertEqual(git(root, 'add', '-f', '--', dep).returncode, 0)
+            self.assertEqual(rootfs_files(root), [dep, own])
+            self.assertEqual(len(install_dir_problems(root)), 1, 'a tracked file under node_modules must be reported')
 
     def test_s6_services_that_touch_data_start_after_init_woow(self):
         s6 = ROOT / S6
