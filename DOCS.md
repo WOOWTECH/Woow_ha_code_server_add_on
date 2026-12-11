@@ -77,7 +77,7 @@ What this means for you:
 - Commands you approve, or that Codex runs with escalated permissions, do run, with this add-on's full access (see Security above: treat it like a root shell on your Home Assistant). Read a command before you approve it.
 - Commands Codex would run inside its sandbox without asking fail with the error above. Codex does not get a restricted read-only or workspace-only mode here.
 - The add-on does not change your Codex sandbox or approval settings. Do not set `sandbox_mode = "danger-full-access"` to silence the error unless you accept that Codex then runs every command with the add-on's full access, without asking.
-- Outside Home Assistant, the sandbox works in Docker under an explicitly provisioned host profile; on Podman and Kubernetes it may work but has not yet been tested on these Codex versions. See `security/codex/README.md`.
+- Outside Home Assistant, the sandbox passed a probe in Docker, rootless Podman and Kubernetes under explicitly provisioned host profiles (2026-11-10); none of them has been re-probed on Codex 0.167.0 or 0.172.0. See `security/codex/README.md`.
 
 ## Migrating from the community `vscode` add-on mirror
 
