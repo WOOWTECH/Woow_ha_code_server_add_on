@@ -59,8 +59,8 @@ configuration:
     name: Reset pi state (unavailable)
     description: >-
       Reset is disabled since 0.1.22. Leave this off: while it is on, or while
-      a receipt from an earlier reset exists, the add-on is expected to stop at
-      startup for review. Nothing is deleted automatically.
+      a receipt from an earlier reset exists, the add-on stops at startup for
+      review. Nothing is deleted automatically.
   env_vars:
     name: Extra environment variables
     description: >-
