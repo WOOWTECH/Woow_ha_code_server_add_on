@@ -88,6 +88,7 @@ rootfs/
   etc/s6-overlay/scripts/init-woow           新 oneshot 的實際腳本
   etc/s6-overlay/s6-rc.d/init-woow/          type=oneshot，up 指向上面那支腳本
   etc/s6-overlay/s6-rc.d/init-code-server/dependencies.d/init-woow   依賴邊（上游服務、我們加的標記檔）
+  etc/s6-overlay/s6-rc.d/init-user/dependencies.d/init-woow          依賴邊：packages／init_commands 等 init-woow 完成
   etc/s6-overlay/s6-rc.d/nginx-direct/       F2 備援 longrun（依 direct_password 自我開關）
   etc/s6-overlay/user-bundles.d/user/contents.d/{init-woow,nginx-direct}  s6 bundle 成員標記
 docs/ARCHITECTURE.md             s6-rc 圖、settings 合併安全性證明、「為什麼不能加 nginx shim」
