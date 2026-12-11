@@ -70,7 +70,7 @@ check_reset_guard() {
         exit 1
     fi
     if ! RESET_RESULT="$(PI_AGENT_DATA_DIR="${DATA}" /usr/local/bin/woow-reset-pi-state "${RESET_REQUESTED}")"; then
-        bashio::log.error "init-woow: reset state unknown; start stopped for review"
+        bashio::log.error "init-woow: start stopped for review by the reset_pi_state check (the reset_pi_state message above gives the reason)"
         exit 1
     fi
     case "${RESET_RESULT}" in
@@ -193,12 +193,13 @@ node /opt/woow-connectors/seed-extensions.mjs || bashio::log.warning "Connector 
 # notice during this start is the receipt: one that exists here, or a lookup
 # error, makes this oneshot exit non-zero. The option is read through
 # bashio's options cache, which the first bashio::config call above fills
-# and nothing here flushes (per bashio v0.19.0's source; not inspected in a
-# built image), so this check sees the value the first check saw; an
-# option turned on during this start is not noticed by it. s6-rc is
-# documented not to start dependents of a failed oneshot; that has not been
-# verified on a built image. This is detection, not a lock: it does not undo
-# or prevent the writes above, and a receipt created after this check is
-# seen only by the next start's first check.
+# at the latest (upstream's base-app-log-level may fill it earlier; that
+# order was not verified) and nothing here flushes (per bashio v0.19.0's
+# source; not inspected in a built image), so this check sees the value
+# the first check saw; an option turned on during this start is not
+# noticed by it. s6-rc is documented not to start dependents of a failed
+# oneshot; that has not been verified on a built image. This is detection,
+# not a lock: it does not undo or prevent the writes above, and a receipt
+# created after this check is seen only by the next start's first check.
 check_reset_guard
 bashio::log.info "init-woow: done"

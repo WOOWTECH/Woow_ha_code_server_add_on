@@ -51,9 +51,9 @@ configuration:
       填寫後會以 ANTHROPIC_API_KEY 提供給終端機的 `claude`、聊天側欄的
       Claude Code 代理，以及 Claude Code 擴充。
   reset_pi_state:
-    name: 重置 pi 狀態（暫停）
+    name: 重置 pi 狀態（停用）
     description: >-
-      0.1.22 起暫停重置，請保持關閉：開啟時，或存在先前重置留下的收據時，外掛會在啟動時停下以待檢查；不會自動刪除任何資料。
+      0.1.22 起停用重置，請保持關閉：開啟時，或存在先前重置留下的收據時，外掛預期會在啟動時停下以待檢查；不會自動刪除任何資料。
   env_vars:
     name: 額外環境變數
     description: >-

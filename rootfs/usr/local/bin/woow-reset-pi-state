@@ -5,7 +5,7 @@ set -u
 receipt=${WOOW_RESET_RECEIPT:-/data/.woow-reset-pi-state}
 case "${1:-}" in
     true)
-        echo 'reset_pi_state: outcome unknown; automatic reset is disabled' >&2
+        echo 'reset_pi_state: the option is on, but the automatic reset is disabled; start stopped. Turn off "Reset pi state" (reset_pi_state) in the add-on configuration, then start the add-on again.' >&2
         exit 1 ;;
     false)
         # Shell test operators collapse EIO/EACCES into "not present".
@@ -53,7 +53,7 @@ finally:
         os.close(fd)
 PY_CHECK
         then
-            echo 'reset_pi_state: receipt state unavailable or present; start stopped' >&2
+            echo "reset_pi_state: receipt ${receipt} is present, or looking it up failed (state unknown); start stopped for review. The receipt is left as it is." >&2
             exit 1
         fi
         echo idle

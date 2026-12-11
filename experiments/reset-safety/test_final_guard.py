@@ -11,8 +11,10 @@ documented s6 behaviour, not verified on a built image.
 
 Only the receipt arm is a mid-start detector. The fake bashio::config has no
 cache; real bashio (v0.19.0, lib/apps.sh:644-674) serves the options from
-/tmp/.bashio, filled by init-woow's first read before the first check, so in
-a real start the final check sees the option value the first check saw.
+/tmp/.bashio, filled at the latest by init-woow's first option read, before
+the first check (upstream's base-app-log-level may fill it earlier; that
+order was not verified), so in a real start the final check sees the option
+value the first check saw.
 """
 import os
 from pathlib import Path

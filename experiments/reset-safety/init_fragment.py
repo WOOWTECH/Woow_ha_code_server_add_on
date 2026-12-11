@@ -15,7 +15,7 @@ import subprocess
 
 STEPS = ('pi-seed', 'migrate-claude-state', 'woow-agent-sync', 'seed-extensions')
 DONE = 'INFO init-woow: done'
-UNKNOWN = 'ERROR init-woow: reset state unknown; start stopped for review'
+UNKNOWN = 'ERROR init-woow: start stopped for review by the reset_pi_state check (the reset_pi_state message above gives the reason)'
 UNAVAILABLE = 'ERROR init-woow: reset option unavailable; start stopped'
 
 REPLACEMENTS = (

@@ -18,7 +18,7 @@
 
 「停止」在測試裡的意思是 init-woow 以非零碼結束、沒有印出 done。s6-rc 文件寫「oneshot 失敗時不啟動依賴它的服務」，debian-base `Dockerfile:17` 設 `S6_BEHAVIOUR_IF_STAGE2_FAILS=2`；這兩件事**都沒有在建好的映像上開機驗證**，而且不依賴 init-woow 的服務（nginx-direct、init-mysql、init-mosquitto）仍可能啟動。
 
-**這是服務啟動前的偵測，不是預防**：最後檢查前 seed 已寫的檔案保留；最後檢查之後才建立的 receipt，本次啟動不會發現，下一次啟動在 workspace 與 seed 前停止。「晚到 receipt 必須阻止 seed 寫入」這個性質**仍未達成**。測試鉤子是在固定時點執行的合成 writer，不是真並行程序。`test_receipt_eio.py` 另以 strace 只在第三次（最後）檢查注入 EIO；`tests/reset-pi-state.sh`（CI 步驟會呼叫）也會跑它。strace 不存在或無法 ptrace／注入時，整個檔案的測試會**顯示為 skipped 並附原因**（在 GitHub Actions 另出一則 warning）；skip 不等於通過，前置檢查通過後 trace 沒有 `(INJECTED)` 仍是失敗。GitHub `ubuntu-latest` 是否預裝 strace 未查證，所以 CI 綠燈可能含這個 skip。
+**這是服務啟動前的偵測，不是預防**：最後檢查前 seed 已寫的檔案保留；最後檢查之後才建立的 receipt，本次啟動不會發現，下一次啟動在 workspace 與 seed 前停止。「晚到 receipt 必須阻止 seed 寫入」這個性質**仍未達成**。測試鉤子是在固定時點執行的合成 writer，不是真並行程序。`test_receipt_eio.py` 另以 strace 只在第三次（最後）檢查注入 EIO；`tests/reset-pi-state.sh`（CI 步驟會呼叫）也會跑它。strace 不存在或無法 ptrace／注入時，整個檔案的測試會**顯示為 skipped 並附原因**（環境變數 `GITHUB_ACTIONS=true` 時另在 stderr 寫一行 `::warning`，Actions 是否把它顯示為警告未驗證）；skip 不等於通過，前置檢查通過後 trace 沒有 `(INJECTED)` 仍是失敗。GitHub `ubuntu-latest` 是否預裝 strace 未查證，所以 CI 綠燈可能含這個 skip。
 
 `test_product_guard.py` 的 `test_change_after_preseed_recheck_is_not_a_lock` 只執行第一、二次檢查，從不執行 init-woow 的最後（第三次）檢查；它釘的是「第二次檢查之後的變化照樣進到假 seed」。最後檢查之後的 receipt 由 `test_final_guard.py` 的 `test_receipt_after_final_check_is_seen_only_by_next_start` 釘住。讀產品檔的五個測試檔（`test_writer_contract.py`、`test_final_guard.py`、`test_receipt_eio.py`、`test_product_guard.py`、`test_receipt_probe_unit.py`）都接受 `HA_RESET_SOURCE_ROOT`，可以拿同一份測試檔去測另一棵匯出的來源樹。
 
