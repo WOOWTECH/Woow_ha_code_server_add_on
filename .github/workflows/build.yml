@@ -287,6 +287,121 @@ jobs:
       sbom_artifact: upgrade-comparison-sbom-*
       image_artifact: upgrade-comparison-image-*
 
+  # Verification of the 0.1.22 reset stop path on this PR's built amd64 image
+  # (not a required check). The image runs under the Store's mock Supervisor
+  # the way the upgrade test runs it; the check shows whether a reset receipt,
+  # reset_pi_state: true or a failed receipt lookup stops init-woow before
+  # code-server starts. Scenarios and verdicts: tests/stop-path/README.md.
+  stop-path:
+    name: Reset stop path (built amd64 image)
+    needs: build
+    # PRs only: only a PR build saves the image as an artifact, and main's
+    # build.yml (which the Store requires) never runs this job.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      actions: read
+    env:
+      COMPONENT: woow_ha_code_server
+      # Woow_HA_App_Store's .addon-sync (upgrade_runtime.py, mock_supervisor.py)
+      # is imported, not copied; its Python API is internal, so it is pinned.
+      STORE_SHA: 9c28e149b713c91dce2673b8c8ef4cdd2696d350
+      EVIDENCE: ${{ github.workspace }}/stop-path-evidence
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Checkout the Store's upgrade-test tooling at the pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: WOOWTECH/Woow_HA_App_Store
+          ref: 9c28e149b713c91dce2673b8c8ef4cdd2696d350
+          path: tooling
+          sparse-checkout: .addon-sync
+          persist-credentials: false
+
+      - name: Check the Store commit and install its Python requirements
+        run: |
+          set -euo pipefail
+          test "$(git -C tooling rev-parse HEAD)" = "${STORE_SHA}"
+          python3 -m pip install -r tooling/.addon-sync/requirements.txt
+
+      - name: Unit tests of the verdicts and the scenario setup
+        env:
+          STOP_PATH_TOOLING: ${{ github.workspace }}/tooling/.addon-sync
+        run: python3 -m unittest discover -s source/tests/stop-path -p 'test_*.py' -v
+
+      - name: Find this run's image artifact
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # This run only: the attempt whose Build (amd64) uploaded the image,
+          # this one or, after "Re-run failed jobs", the latest earlier one.
+          prefix="upgrade-comparison-image-${COMPONENT}-attempt-"
+          attempt="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.expired | not) | .name | select(startswith(\"${prefix}\")) | ltrimstr(\"${prefix}\")" \
+            | awk -v max="${GITHUB_RUN_ATTEMPT}" '$1 ~ /^[0-9]+$/ && $1 + 0 <= max + 0' | sort -n | tail -n 1)"
+          if [ -z "${attempt}" ]; then
+            echo "::error title=Reset stop path::environment broken: this run has no ${prefix}N artifact, so there is no built image to test"
+            exit 1
+          fi
+          echo "attempt=${attempt}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upgrade-comparison-image-${{ env.COMPONENT }}-attempt-${{ steps.artifact.outputs.attempt }}
+          path: ${{ runner.temp }}/image
+
+      - name: Download the SBOM of the same build (image ID cross-check)
+        # Only a cross-check: the labels and the in-image file hashes are required.
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upgrade-comparison-sbom-${{ env.COMPONENT }}-attempt-${{ steps.artifact.outputs.attempt }}
+          path: ${{ runner.temp }}/sbom
+
+      - name: Load the image
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/image/${COMPONENT}.tar"
+          # manifest.json names the config digest that the SBOM's imageID is compared with.
+          tar -xOf "${archive}" manifest.json > "${RUNNER_TEMP}/archive-manifest.json" \
+            || echo "::warning title=Reset stop path::the image archive has no manifest.json; the SBOM cross-check is skipped"
+          out="$(docker load -i "${archive}")"
+          printf '%s\n' "${out}"
+          rm -f "${archive}"
+          grep -Fxq "Loaded image: upgrade-comparison/${COMPONENT}:new" <<< "${out}"
+
+      - name: Run the stop-path scenarios
+        run: >-
+          python3 source/tests/stop-path/stop_path.py run
+          --tooling tooling/.addon-sync --source source
+          --image "upgrade-comparison/${COMPONENT}:new" --expect-revision "${GITHUB_SHA}"
+          --sbom "${RUNNER_TEMP}/sbom/${COMPONENT}.syft.json"
+          --archive-manifest "${RUNNER_TEMP}/archive-manifest.json"
+          --evidence "${EVIDENCE}" --work "${RUNNER_TEMP}/stop-path-work"
+
+      - name: Self-check the evidence
+        if: always()
+        run: python3 source/tests/stop-path/stop_path.py selfcheck --evidence "${EVIDENCE}"
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reset-stop-path-evidence-attempt-${{ github.run_attempt }}
+          path: stop-path-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
   # Both architecture images are pushed: publish the Release the App Store
   # ships. The shared workflow tags v<version> and skips a released version.
   release:

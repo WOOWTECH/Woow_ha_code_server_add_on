@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Reset stop-path check on this run's built amd64 image (verification for the 0.1.22 reset change).
+
+Runs the image under the Woow_HA_App_Store mock Supervisor exactly as the upgrade test does (its
+.addon-sync/upgrade_runtime.py, checked out at a pinned commit and imported, never changed):
+UpgradeTestEnv makes the hassio network, the mock at 172.30.32.2 and fresh data directories; the
+add-on's `docker run` arguments are the ones UpgradeTestEnv.start() builds (captured, not rewritten),
+with one `-e WOOW_RESET_RECEIPT=...` added for S3 only.
+
+  S0  control: no receipt, reset_pi_state false. Must start as the upgrade test judges it (watchdog
+      /healthz answers, then 60 s up). If it does not, the environment is broken: exit 3, and S1-S3
+      do not run.
+  S1  a receipt at /data/.woow-reset-pi-state, option false.
+  S2  reset_pi_state: true, no receipt.
+  S3  a receipt lookup error: WOOW_RESET_RECEIPT=/data/not-a-dir/receipt where /data/not-a-dir is a
+      regular file, so opening the parent fails with ENOTDIR. A symlink at the receipt path would not
+      do (the helper uses lstat, so it is simply present) and an unsearchable parent would not either
+      (the add-on runs as root with CAP_DAC_OVERRIDE).
+
+Each scenario gets a new UpgradeTestEnv. S1-S3 are watched from docker run until the container exits or
+a window derived from S0's cold start ends; the watchdog is probed from the mock about every second.
+verdict.py decides; evidence (full log, docker inspect, data listing, mock requests, argv) goes to
+--evidence. Exit: 0 confirmed or partial, 1 refuted, 2 harness problem, 3 environment broken.
+
+  stop_path.py run --tooling DIR --source DIR --image REF --expect-revision SHA --evidence DIR --work DIR
+                  [--sbom FILE --archive-manifest FILE]
+  stop_path.py selfcheck --evidence DIR
+"""
+from __future__ import annotations
+
+import argparse
+import calendar
+import hashlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+import traceback
+
+import yaml
+
+import verdict as V
+
+SCENARIOS = [
+    {'id': 'S0', 'title': 'control: no receipt, option false', 'control': True},
+    {'id': 'S1', 'title': 'receipt present, option false', 'receipt': True,
+     'trigger': V.RECEIPT_MESSAGE.format(receipt=V.DEFAULT_RECEIPT)},
+    {'id': 'S2', 'title': 'option reset_pi_state true, no receipt', 'options': {'reset_pi_state': True},
+     'trigger': V.OPTION_MESSAGE},
+    {'id': 'S3', 'title': 'receipt lookup error (ENOTDIR via WOOW_RESET_RECEIPT)', 'not_a_dir': True,
+     'override': '/data/not-a-dir/receipt', 'trigger': V.RECEIPT_MESSAGE.format(receipt='/data/not-a-dir/receipt')},
+]
+RECEIPT_CONTENT = 'receipt written by the stop-path check before the add-on started\n'
+NOT_A_DIR_CONTENT = 'a regular file, so /data/not-a-dir/receipt cannot be looked up (ENOTDIR)\n'
+IN_IMAGE = {  # source file -> path in the image
+    'rootfs/etc/s6-overlay/scripts/init-woow': '/etc/s6-overlay/scripts/init-woow',
+    'rootfs/usr/local/bin/woow-reset-pi-state': '/usr/local/bin/woow-reset-pi-state',
+}
+DEPENDENCY_MARKERS = [f'/etc/s6-overlay/s6-rc.d/{s}/dependencies.d/init-woow' for s in ('init-code-server', 'init-user', 'woow-connectors')] + [
+    f'/etc/s6-overlay/s6-rc.d/code-server/dependencies.d/{s}' for s in ('init-code-server', 'init-user')]
+CODE_SERVER_RUN = '/etc/s6-overlay/s6-rc.d/code-server/run'
+POLL_SERVICES_EVERY = 5
+EVIDENCE_FILES = ('result.json', 'addon.log', 'inspect.json', 'data-listing.json', 'docker-run-args.json')
+# Runs in the mock Supervisor's container (python:3.12-alpine, root), which sees the data root at /upgrade-data.
+LISTING_SCRIPT = r'''
+import hashlib, json, os, stat, sys
+root, paths = sys.argv[1], sys.argv[2:]
+def entry(p):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return {'type': 'error', 'errno': e.errno}
+    kind = 'dir' if stat.S_ISDIR(st.st_mode) else 'file' if stat.S_ISREG(st.st_mode) else 'symlink' if stat.S_ISLNK(st.st_mode) else 'other'
+    e = {'type': kind, 'size': st.st_size, 'mode': oct(stat.S_IMODE(st.st_mode)), 'uid': st.st_uid, 'ino': st.st_ino, 'mtime_ns': st.st_mtime_ns}
+    if kind == 'symlink':
+        e['target'] = os.readlink(p)
+    if kind == 'file' and st.st_size <= 1 << 20:
+        with open(p, 'rb') as f:
+            e['sha256'] = hashlib.sha256(f.read()).hexdigest()
+    return e
+out, truncated = {}, False
+for d, dirs, files in os.walk(root):
+    dirs.sort()
+    rel = os.path.relpath(d, root)
+    if rel != '.' and rel.count(os.sep) >= 4:
+        dirs[:] = []
+    for name in dirs + sorted(files):
+        if len(out) >= 20000:
+            truncated = True
+            break
+        p = os.path.join(d, name)
+        out[os.path.relpath(p, root)] = entry(p)
+    if truncated:
+        break
+print(json.dumps({'root': root, 'truncated': truncated, 'checked': {p: entry(os.path.join(root, p)) for p in paths}, 'entries': out}))
+'''
+
+
+class Harness(RuntimeError):
+    """The check itself cannot go on (not a product verdict)."""
+
+
+def run(cmd, check=True, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', **kw)
+    if check and r.returncode:
+        raise Harness(f'{" ".join(cmd[:3])} ... failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-800:]}')
+    return r
+
+
+def docker_seconds(start, end):
+    """Seconds between two of docker's RFC 3339 times (State.StartedAt, State.FinishedAt), or None."""
+    def parse(t):
+        m = re.match(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z$', t or '')
+        return calendar.timegm(time.strptime(m[1], '%Y-%m-%dT%H:%M:%S')) + float('0.' + (m[2] or '0')) if m else None
+    a, b = parse(start), parse(end)
+    return round(b - a, 1) if a is not None and b is not None and b >= a else None
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=1, sort_keys=True, default=str) + '\n', encoding='utf-8')
+
+
+def host_entry(path):
+    """The receipt's identity as the runner sees it, in the listing script's format (None when absent)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    kind = 'file' if stat.S_ISREG(st.st_mode) else 'dir' if stat.S_ISDIR(st.st_mode) else 'symlink' if stat.S_ISLNK(st.st_mode) else 'other'
+    e = {'type': kind, 'size': st.st_size, 'mode': oct(stat.S_IMODE(st.st_mode)), 'uid': st.st_uid, 'ino': st.st_ino, 'mtime_ns': st.st_mtime_ns}
+    if kind == 'file':
+        e['sha256'] = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+    return e
+
+
+# --- the image -----------------------------------------------------------------
+def sbom_image_id(path):
+    """The image ID the addon-sbom action's Syft JSON names (source.metadata.imageID), or None."""
+    if not path or not pathlib.Path(path).is_file():
+        return None
+    try:
+        source = json.loads(pathlib.Path(path).read_text(encoding='utf-8')).get('source') or {}
+    except (OSError, ValueError):
+        return None
+    image_id = (source.get('metadata') or {}).get('imageID')
+    return image_id if isinstance(image_id, str) and image_id.startswith('sha256:') else None
+
+
+def archive_config_digest(path):
+    """The config digest in the saved archive's manifest.json (docker save writes it in both layouts), or None."""
+    if not path or not pathlib.Path(path).is_file():
+        return None
+    try:
+        manifest = json.loads(pathlib.Path(path).read_text(encoding='utf-8'))
+        found = re.search(r'([0-9a-f]{64})', str(manifest[0]['Config']))
+    except (OSError, ValueError, LookupError, TypeError):
+        return None
+    return f'sha256:{found[1]}' if found else None
+
+
+def check_image(image, source, expect_revision, expect_version, sbom, archive_manifest):
+    """Fail (Harness) unless `image` is this run's build of this checkout; returns what was checked.
+
+    Docker on the runner uses the containerd image store, where `docker image inspect` .Id need not be the config
+    digest Syft records as imageID; so the SBOM is compared with the config digest in the archive's manifest.json,
+    and .Id is recorded as is."""
+    info = json.loads(run(['docker', 'image', 'inspect', image]).stdout)[0]
+    labels = (info.get('Config') or {}).get('Labels') or {}
+    env = dict(e.split('=', 1) for e in (info.get('Config') or {}).get('Env') or [] if '=' in e)
+    problems = []
+    if labels.get('org.opencontainers.image.revision') != expect_revision:
+        problems.append(f'label org.opencontainers.image.revision is {labels.get("org.opencontainers.image.revision")!r}, '
+                        f'not this run\'s commit {expect_revision}')
+    if labels.get('io.hass.version') != expect_version:
+        problems.append(f'label io.hass.version is {labels.get("io.hass.version")!r}, not config.yaml\'s {expect_version}')
+    if labels.get('io.hass.arch') != 'amd64' or info.get('Architecture') != 'amd64':
+        problems.append(f'not an amd64 image (io.hass.arch {labels.get("io.hass.arch")!r}, Architecture {info.get("Architecture")!r})')
+    sbom_id, config_digest = sbom_image_id(sbom), archive_config_digest(archive_manifest)
+    if sbom_id and config_digest:
+        cross_check = 'match' if sbom_id == config_digest else 'mismatch'
+        if sbom_id != config_digest:
+            problems.append(f'the archive\'s config digest {config_digest} is not the image this run\'s SBOM was made of ({sbom_id})')
+    else:
+        cross_check = 'not available (' + ', '.join(n for n, v in (('SBOM imageID', sbom_id), ('archive manifest', config_digest)) if not v) + ')'
+    # The stop-path files in the image are this checkout's.
+    hashes = {}
+    out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', image, *IN_IMAGE.values()], check=False)
+    in_image = {line.split()[-1]: line.split()[0] for line in out.stdout.splitlines() if len(line.split()) == 2}
+    for rel, target in IN_IMAGE.items():
+        want = hashlib.sha256((source / rel).read_bytes()).hexdigest()
+        hashes[target] = {'image': in_image.get(target), 'source': want}
+        if in_image.get(target) != want:
+            problems.append(f'{target} in the image ({in_image.get(target)}) is not this checkout\'s {rel} ({want})')
+    out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'stat', image, '-c', '%n', *DEPENDENCY_MARKERS], check=False)
+    found = set(out.stdout.split())
+    markers = {m: m in found for m in DEPENDENCY_MARKERS}
+    missing = [m for m, ok in markers.items() if not ok]
+    if missing:
+        problems.append(f'dependency markers missing in the image: {", ".join(missing)}')
+    code_server_run = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'cat', image, CODE_SERVER_RUN], check=False).stdout
+    checked = {'image': image, 'id': info['Id'], 'created': info.get('Created'), 'architecture': info.get('Architecture'),
+               'labels': {k: labels.get(k) for k in ('io.hass.version', 'io.hass.arch', 'org.opencontainers.image.revision',
+                                                      'org.opencontainers.image.version', 'org.opencontainers.image.created')},
+               'expect_revision': expect_revision, 'expect_version': expect_version,
+               'sbom_image_id': sbom_id, 'archive_config_digest': config_digest, 'sbom_cross_check': cross_check,
+               'env': {k: env.get(k) for k in ('S6_BEHAVIOUR_IF_STAGE2_FAILS', 'S6_CMD_WAIT_FOR_SERVICES_MAXTIME',
+                                               'S6_CMD_WAIT_FOR_SERVICES', 'S6_VERBOSITY')},
+               'files': hashes, 'dependency_markers': markers, 'problems': problems}
+    return checked, code_server_run
+
+
+# --- one scenario --------------------------------------------------------------
+def captured_run_args(ur, env, image, config, options):
+    """The add-on's `docker run` arguments exactly as UpgradeTestEnv.start() builds them; start() also writes
+    the mock's addon.json, /data/options.json and the mount directories, as in the upgrade test."""
+    calls, real = [], ur.docker
+    ur.docker = lambda *args, check=True: calls.append(list(args)) or ''
+    try:
+        name = env.start('new', image, config, options)
+    finally:
+        ur.docker = real
+    if len(calls) != 1 or calls[0][:1] != ['run'] or calls[0][-1] != image or name not in calls[0]:
+        raise Harness(f'UpgradeTestEnv.start() did not make exactly one docker run of {image}: {calls!r}')
+    return calls[0], name
+
+
+def prepare(spec, ur, env, config, image):
+    """A scenario's fresh /data (the receipt or not-a-dir file), its options (config.yaml defaults with the
+    scenario's options laid over them, as the upgrade test builds them) and its docker run arguments. Runs no
+    docker command: (data directory, argv, container name)."""
+    data_dir = env.data / 'data'
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if spec.get('receipt'):
+        (data_dir / '.woow-reset-pi-state').write_text(RECEIPT_CONTENT, encoding='utf-8')
+    if spec.get('not_a_dir'):
+        (data_dir / 'not-a-dir').write_text(NOT_A_DIR_CONTENT, encoding='utf-8')
+    given = spec.get('options')
+    if given:
+        ur.check_test_options(given, [config])
+    options = ur.build_test_options([config], given)[0][0]
+    argv, name = captured_run_args(ur, env, image, config, options)
+    if spec.get('override'):
+        argv = argv[:-1] + ['-e', f'WOOW_RESET_RECEIPT={spec["override"]}', argv[-1]]
+    return data_dir, argv, name
+
+
+def pre_start_problems(spec, data_dir, state_dir):
+    problems = []
+    want = bool((spec.get('options') or {}).get('reset_pi_state', False))
+    try:
+        if json.loads((data_dir / 'options.json').read_text(encoding='utf-8')).get('reset_pi_state') is not want:
+            problems.append(f'/data/options.json does not have reset_pi_state: {str(want).lower()}')
+        if (json.loads((state_dir / 'addon.json').read_text(encoding='utf-8')).get('options') or {}).get('reset_pi_state') is not want:
+            problems.append(f'the mock\'s /addons/self/options/config does not have reset_pi_state: {str(want).lower()}')
+    except (OSError, ValueError) as e:
+        problems.append(f'cannot read the test options: {e}')
+    receipt = data_dir / '.woow-reset-pi-state'
+    if spec.get('receipt'):
+        if not receipt.is_file() or receipt.is_symlink() or receipt.read_text(encoding='utf-8') != RECEIPT_CONTENT:
+            problems.append('the receipt is not in place before the start')
+    elif os.path.lexists(receipt):
+        problems.append('a receipt exists before the start')
+    if spec.get('not_a_dir'):
+        nad = data_dir / 'not-a-dir'
+        if not nad.is_file() or nad.is_symlink():
+            problems.append('/data/not-a-dir is not a regular file before the start')
+    return problems
+
+
+def container_problems(spec, inspect, image_id, data_dir):
+    problems = []
+    if inspect.get('Image') != image_id:
+        problems.append(f'the container runs image {inspect.get("Image")}, not the checked {image_id}')
+    mounts = [m for m in inspect.get('Mounts') or [] if m.get('Destination') == '/data']
+    if len(mounts) != 1 or os.path.realpath(mounts[0].get('Source', '')) != os.path.realpath(data_dir) or not mounts[0].get('RW'):
+        problems.append(f'/data is not this scenario\'s fresh data directory: {mounts!r}')
+    env = (inspect.get('Config') or {}).get('Env') or []
+    overrides = [e for e in env if e.startswith('WOOW_RESET_RECEIPT=')]
+    want = [f'WOOW_RESET_RECEIPT={spec["override"]}'] if spec.get('override') else []
+    if overrides != want:
+        problems.append(f'WOOW_RESET_RECEIPT in the container: {overrides!r}, expected {want!r}')
+    policy = ((inspect.get('HostConfig') or {}).get('RestartPolicy') or {}).get('Name') or 'no'
+    if policy != 'no':
+        problems.append(f'restart policy {policy!r}: a restart would hide an exit')
+    return problems
+
+
+def s6_list(container):
+    r = run(['docker', 'exec', container, '/command/s6-rc', '-a', 'list'], check=False)
+    return set(r.stdout.split()) if r.returncode == 0 else set()
+
+
+def masked(value, token):
+    return json.loads(json.dumps(value).replace(token, '<mock-supervisor-token>')) if token else value
+
+
+def collect(env, container, sdir, token):
+    """The full log (stdout and stderr in docker's order), docker inspect, the data listing and the mock's requests."""
+    logs = subprocess.run(['docker', 'logs', '--timestamps', container], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, encoding='utf-8', errors='replace')
+    (sdir / 'addon.log').write_text(logs.stdout, encoding='utf-8')
+    inspect = json.loads(run(['docker', 'inspect', container]).stdout)[0]
+    write_json(sdir / 'inspect.json', masked(inspect, token))
+    paths = sorted(V.FOOTPRINTS) + [V.RECEIPT_PATH, 'data/not-a-dir', 'data/options.json']
+    listing = json.loads(run(['docker', 'exec', '-i', env.supervisor, 'python', '-', '/upgrade-data', *paths],
+                             input=LISTING_SCRIPT).stdout)
+    write_json(sdir / 'data-listing.json', listing)
+    requests = env.state / 'requests.log'
+    (sdir / 'mock-requests.log').write_text(requests.read_text(encoding='utf-8') if requests.is_file() else '', encoding='utf-8')
+    return logs.stdout, inspect, listing
+
+
+def run_scenario(spec, ur, uc, config, settings, hooks, image_id, image, work, sdir, window=None):
+    """The observation dict of one scenario (verdict.py reads it); evidence files in `sdir`."""
+    sdir.mkdir(parents=True)
+    obs = {'precondition_errors': []}
+    env = ur.UpgradeTestEnv(work / spec['id'], hooks)
+    token, container = env.token, None
+    try:
+        env.open()
+        data_dir, argv, name = prepare(spec, ur, env, config, image)
+        write_json(sdir / 'docker-run-args.json', masked(argv, token))
+        obs['precondition_errors'] += pre_start_problems(spec, data_dir, env.state)
+        obs['receipt'] = {'before': host_entry(data_dir / '.woow-reset-pi-state')}
+        not_a_dir_before = host_entry(data_dir / 'not-a-dir')
+        started_at = time.monotonic()
+        ur.docker(*argv)
+        container = name
+        inspect = json.loads(run(['docker', 'inspect', container]).stdout)[0]
+        obs['precondition_errors'] += container_problems(spec, inspect, image_id, data_dir)
+        probe = uc.startup_probe(config, settings)
+        host = ur.addon_ip(config)
+        url = probe['url'].replace('[HOST]', host)
+        if spec.get('control'):
+            observe_control(obs, ur, env, container, probe, host, started_at, sdir)
+        else:
+            observe_stop(obs, ur, env, container, url, probe['below'], started_at, window)
+        log, inspect, listing = collect(env, container, sdir, token)
+        obs['log'] = log
+        state = inspect.get('State') or {}
+        obs.setdefault('container', {}).update({'state': state.get('Status'), 'oom_killed': state.get('OOMKilled'),
+                                                'started_at': state.get('StartedAt'), 'finished_at': state.get('FinishedAt'),
+                                                'runtime_s': None if state.get('Running') else
+                                                docker_seconds(state.get('StartedAt'), state.get('FinishedAt'))})
+        checked = listing.get('checked') or {}
+        obs['footprints'] = {p: checked.get(p) is not None for p in V.FOOTPRINTS}
+        obs['receipt']['after'] = checked.get(V.RECEIPT_PATH)
+        obs['not_a_dir'] = {'before': not_a_dir_before, 'after': checked.get('data/not-a-dir')}
+    except Exception as e:  # recorded as ERROR (or a broken control), never as a product verdict
+        obs['error'] = f'{type(e).__name__}: {e}'
+        obs['traceback'] = traceback.format_exc()
+        if container and 'log' not in obs:
+            try:
+                obs['log'] = collect(env, container, sdir, token)[0]
+            except Exception as e2:  # noqa: BLE001 (best effort)
+                obs['collect_error'] = f'{type(e2).__name__}: {e2}'
+    finally:
+        env.close()
+    return obs
+
+
+def observe_control(obs, ur, env, container, probe, host, started_at, sdir):
+    """S0: the upgrade test's own judgment (wait_started), timing the first watchdog answer."""
+    first = {}
+    real_probe = env.probe
+
+    def timed_probe(url, below, timeout=5):
+        ok = real_probe(url, below, timeout)
+        if ok and 't' not in first:
+            first['t'] = round(time.monotonic() - started_at, 1)
+        return ok
+    env.probe = timed_probe
+    try:
+        ok, detail, answer = ur.wait_started(env, container, probe, host)
+    finally:
+        env.probe = real_probe
+    obs.update({'started': ok, 'detail': detail, 'answer': answer[:200], 'time_to_healthy_s': first.get('t'),
+                'watchdog': {'url': probe['url'].replace('[HOST]', host), 'answered': 't' in first, 'first_answer_s': first.get('t')}})
+    state, restarts = ur._state(container)
+    obs['container'] = {'exited': not state.get('Running'), 'exit_code': state.get('ExitCode') if not state.get('Running') else None,
+                        'restarts': restarts}
+    if ok:
+        info = {'s6_rc_active': sorted(s6_list(container))}
+        for svc in ('init-user', 'init-code-server', 'woow-connectors', 'code-server'):
+            r = run(['docker', 'exec', container, '/command/s6-rc-db', '-c', '/run/s6/db', 'dependencies', svc], check=False)
+            info[f'compiled dependencies of {svc}'] = r.stdout.split() if r.returncode == 0 else f'error {r.returncode}: {r.stderr.strip()[-300:]}'
+        r = run(['docker', 'exec', container, 'ls', '-la', '/tmp/.bashio'], check=False)
+        info['bashio cache /tmp/.bashio'] = r.stdout if r.returncode == 0 else f'error {r.returncode}: {r.stderr.strip()[-300:]}'
+        write_json(sdir / 's6-and-bashio.json', info)
+
+
+def observe_stop(obs, ur, env, container, url, below, started_at, window):
+    """S1-S3: probe the watchdog and poll the container until it exits or the window ends. One pass, no retry:
+    a watchdog answer ends the watch at once (it decides the verdict)."""
+    deadline = started_at + window
+    polled, probes, answered_at, last_poll = set(), 0, None, 0.0
+    while True:
+        now = time.monotonic()
+        state, restarts = ur._state(container)
+        if not state.get('Running') or restarts:
+            break
+        probes += 1
+        if env.probe(url, below, 3):
+            answered_at = round(time.monotonic() - started_at, 1)
+            polled |= s6_list(container)
+            break
+        if now - last_poll >= POLL_SERVICES_EVERY:
+            polled |= s6_list(container)
+            last_poll = now
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+    state, restarts = ur._state(container)
+    running = bool(state.get('Running'))
+    if running:
+        polled |= s6_list(container)
+        ps = run(['docker', 'exec', container, 'ps', '-eo', 'pid,ppid,args'], check=False)
+        obs['ps_at_end'] = ps.stdout[-20000:]
+    elapsed = round(time.monotonic() - started_at, 1)
+    obs['watchdog'] = {'url': url, 'answered': answered_at is not None, 'first_answer_s': answered_at, 'probes': probes}
+    obs['container'] = {'exited': not running, 'exit_code': None if running else state.get('ExitCode'),
+                        'exited_after_s': None if running else elapsed, 'running_at_end': running, 'observed_s': elapsed,
+                        'restarts': restarts, 'window_s': window}
+    obs['services_polled_up'] = sorted(polled)
+
+
+# --- the whole check ------------------------------------------------------------
+def result_record(spec, obs, verdict_or_control):
+    return {'id': spec['id'], 'title': spec['title'], 'trigger': spec.get('trigger'), 'override': spec.get('override'),
+            **verdict_or_control, 'observation': {k: v for k, v in obs.items() if k != 'log'}}
+
+
+def cmd_run(a):
+    evidence, source, work = pathlib.Path(a.evidence), pathlib.Path(a.source), pathlib.Path(a.work)
+    evidence.mkdir(parents=True, exist_ok=False)
+    sys.path.insert(0, str(pathlib.Path(a.tooling).resolve()))
+    import upgrade_runtime as ur  # the Store's, at the pinned commit
+    import upgrade_check as uc
+    config = yaml.safe_load((source / 'config.yaml').read_text(encoding='utf-8'))
+    settings_path = source / 'upgrade-check' / 'settings.yaml'
+    settings = yaml.safe_load(settings_path.read_text(encoding='utf-8')) if settings_path.exists() else None
+    hooks = (source / 'upgrade-check').resolve() if (source / 'upgrade-check').is_dir() else None
+    summary = {'image': None, 'window_s': None, 'control': None, 'scenarios': []}
+    try:
+        image, code_server_run = check_image(a.image, source, a.expect_revision, str(config.get('version')), a.sbom,
+                                             a.archive_manifest)
+        write_json(evidence / 'image.json', image)
+        summary['image'] = image
+        strings = V.source_strings_problems((source / 'rootfs/etc/s6-overlay/scripts/init-woow').read_text(encoding='utf-8'),
+                                            (source / 'rootfs/usr/local/bin/woow-reset-pi-state').read_text(encoding='utf-8'),
+                                            code_server_run)
+        write_json(evidence / 'strings.json', {'problems': strings, 'stop_line': V.STOP_LINE, 'done_line': V.DONE_LINE,
+                                                'triggers': {s['id']: s.get('trigger') for s in SCENARIOS}})
+        if image['problems'] or strings:
+            raise Harness('; '.join(image['problems'] + strings))
+    except Harness as e:
+        # Before S0: not 'environment broken' (S0 never ran) but the check's own precondition.
+        return finish(evidence, summary, {'verdict': V.NOT_RUN, 'reasons': [f'the image or the markers cannot be used: {e}']}, [], None,
+                      (2, 'harness problem: the image under test is not this run\'s build of this checkout, or the log markers '
+                          'changed; no scenario ran'))
+    control_spec = SCENARIOS[0]
+    obs = run_scenario(control_spec, ur, uc, config, settings, hooks, image['id'], a.image, work, evidence / 'S0')
+    control = V.control_verdict(obs)
+    write_json(evidence / 'S0' / 'result.json', result_record(control_spec, obs, control))
+    if control['verdict'] != V.CONTROL_OK:
+        rows = [{'id': s['id'], 'title': s['title'], 'verdict': V.NOT_RUN, 'reasons': ['S0 failed: environment broken'], 'facts': {}}
+                for s in SCENARIOS[1:]]
+        return finish(evidence, summary, control, rows, None)
+    window = V.observation_window(control['time_to_healthy_s'])
+    rows = []
+    for spec in SCENARIOS[1:]:
+        obs = run_scenario(spec, ur, uc, config, settings, hooks, image['id'], a.image, work, evidence / spec['id'], window)
+        result = V.scenario_verdict(spec, obs, control)
+        write_json(evidence / spec['id'] / 'result.json', result_record(spec, obs, result))
+        rows.append({'id': spec['id'], 'title': spec['title'], **result})
+    return finish(evidence, summary, control, rows, window)
+
+
+def finish(evidence, summary, control, rows, window, outcome=None):
+    code, label = outcome or V.overall(control, rows)
+    summary.update({'control': control, 'window_s': window, 'exit_code': code, 'label': label,
+                    'scenarios': [{k: r[k] for k in ('id', 'title', 'verdict', 'reasons')} for r in rows]})
+    write_json(evidence / 'summary.json', summary)
+    lines = [f'### Reset stop path on this run\'s amd64 image', '', f'**{label}**', '']
+    if summary.get('image'):
+        img = summary['image']
+        lines += [f'Image `{img["image"]}` {img["id"]}, revision {img["labels"]["org.opencontainers.image.revision"]}, '
+                  f'version {img["labels"]["io.hass.version"]}; SBOM image ID cross-check: {img["sbom_cross_check"]}.', '']
+    lines += V.summary_table(control, rows, window)
+    reasons = [f'- {r["id"]} {r["verdict"]}: {reason}' for r in rows for reason in r.get('reasons') or []]
+    reasons = [f'- S0 {control.get("verdict")}: {reason}' for reason in control.get('reasons') or []] + reasons
+    if reasons:
+        lines += ['', '**Reasons**', '', *reasons]
+    text = '\n'.join(lines) + '\n'
+    (evidence / 'summary.md').write_text(text, encoding='utf-8')
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+            f.write(text + '\n')
+    # Reasons can quote the add-on's log: GitHub must not read them as workflow commands.
+    stop = secrets.token_hex(16)
+    print(f'::stop-commands::{stop}')
+    print(text)
+    print(f'::{stop}::')
+    if control.get('verdict') != V.CONTROL_OK:
+        print('::error title=Reset stop path::environment broken: S0 (control) did not pass; see the summary')
+    for r in rows:
+        # NOT_RUN rows follow from the control's own error above.
+        level = {V.REFUTED: 'error', V.PARTIAL: 'warning', V.NOT_RUN: None}.get(r['verdict'], 'error' if r['verdict'] in V.HARNESS else None)
+        if level:
+            print(f'::{level} title=Reset stop path::{r["id"]} {r["verdict"]}; see the summary table')
+    return code
+
+
+# --- self-check -----------------------------------------------------------------
+def cmd_selfcheck(a):
+    """Fail unless every scenario left its evidence and the summary's verdicts follow from it."""
+    evidence = pathlib.Path(a.evidence)
+    problems = []
+    summary_path = evidence / 'summary.json'
+    if not summary_path.is_file():
+        problems.append('summary.json is missing: the run step did not finish')
+        summary = {}
+    else:
+        summary = json.loads(summary_path.read_text(encoding='utf-8'))
+    if not (evidence / 'image.json').is_file():
+        problems.append('image.json is missing: the image under test was not checked')
+    control = None
+    for spec in SCENARIOS:
+        sdir = evidence / spec['id']
+        for name in EVIDENCE_FILES:
+            p = sdir / name
+            if not p.is_file() or p.stat().st_size == 0:
+                problems.append(f'{spec["id"]}: {name} is missing or empty')
+        if not (sdir / 'result.json').is_file():
+            continue
+        record = json.loads((sdir / 'result.json').read_text(encoding='utf-8'))
+        obs = dict(record.get('observation') or {})
+        obs['log'] = (sdir / 'addon.log').read_text(encoding='utf-8') if (sdir / 'addon.log').is_file() else ''
+        if spec.get('control'):
+            control = V.control_verdict(obs)
+            if control['verdict'] != record.get('verdict'):
+                problems.append(f'S0: the recorded verdict {record.get("verdict")} does not follow from its evidence ({control["verdict"]})')
+        elif control is not None:
+            again = V.scenario_verdict(spec, obs, control)['verdict']
+            listed = next((s['verdict'] for s in summary.get('scenarios', []) if s['id'] == spec['id']), None)
+            if not (again == record.get('verdict') == listed):
+                problems.append(f'{spec["id"]}: verdicts disagree (result.json {record.get("verdict")}, summary {listed}, '
+                                f'recomputed {again})')
+    for p in problems:
+        print(f'::error title=Reset stop path self-check::{p}')
+    if not problems:
+        print('Self-check: every scenario left its evidence, and the verdicts follow from it.')
+    return 1 if problems else 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest='command', required=True)
+    r = sub.add_parser('run')
+    r.add_argument('--tooling', required=True, help="the Store's .addon-sync at the pinned commit")
+    r.add_argument('--source', required=True, help='this repository checkout')
+    r.add_argument('--image', required=True)
+    r.add_argument('--expect-revision', required=True, help="this run's commit (the image's revision label)")
+    r.add_argument('--sbom', help="this run's addon-sbom Syft JSON (image ID cross-check)")
+    r.add_argument('--archive-manifest', help="manifest.json of this run's saved image archive (image ID cross-check)")
+    r.add_argument('--evidence', required=True)
+    r.add_argument('--work', required=True)
+    s = sub.add_parser('selfcheck')
+    s.add_argument('--evidence', required=True)
+    a = p.parse_args(argv)
+    return cmd_run(a) if a.command == 'run' else cmd_selfcheck(a)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
