@@ -121,6 +121,12 @@ jobs:
       - name: Sidebar panel is enabled once, never re-POSTed
         run: sh tests/ingress-panel.sh
 
+      - name: reset_pi_state runs once and turns itself off with the full options
+        run: sh tests/reset-pi-state.sh
+
+      - name: log_level reaches code-server as --log
+        run: sh tests/code-server-log-level.sh
+
   # A version with a Release is what the App Store ships (registry
   # ref_policy: release), so its image is never rebuilt under the same tag.
   # Pushes that do not bump config.yaml therefore build only on PRs; the next
