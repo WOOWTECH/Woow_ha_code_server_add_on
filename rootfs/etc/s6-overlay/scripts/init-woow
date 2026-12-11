@@ -198,7 +198,8 @@ node /opt/woow-connectors/seed-extensions.mjs || bashio::log.warning "Connector 
 # source; not inspected in a built image), so this check sees the value
 # the first check saw; an option turned on during this start is not
 # noticed by it. s6-rc is documented not to start dependents of a failed
-# oneshot; that has not been verified on a built image. This is detection,
+# oneshot; on a built image that was observed when the first check failed,
+# and it remains unverified there for this final check. This is detection,
 # not a lock: it does not undo or prevent the writes above, and a receipt
 # created after this check is seen only by the next start's first check.
 check_reset_guard

@@ -7,7 +7,8 @@ services that depend on init-woow start, not prevention: the seed writes made
 before the final check stay, and a receipt created after it is seen only by
 the next start. "Before the services start" means init-woow exits non-zero
 without logging done; that s6-rc then does not start its dependents is
-documented s6 behaviour, not verified on a built image.
+documented s6 behaviour, observed on a built image when the first check
+failed and still unverified there for the final check.
 
 Only the receipt arm is a mid-start detector. The fake bashio::config has no
 cache; real bashio (v0.19.0, lib/apps.sh:644-674) serves the options from
