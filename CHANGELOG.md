@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.22
+
+- The Codex sandbox hint (since 0.1.20) no longer depends on bubblewrap's exact wording. The add-on runs a small bubblewrap test before each sandboxed Codex command; the hint now appears when that test fails with "Permission denied", whatever bubblewrap's message says around it. Before, a reworded bubblewrap message would have silently turned the hint off. The test reads the message in the C locale, so a translated system language does not hide it.
+- `bwrap --help` and `bwrap --version`, which Codex runs to check bubblewrap's options, no longer run that test or print the hint.
+- The Documentation, section "Codex sandbox", now states only what was verified: the Codex versions checked (0.167.0 and 0.172.0), and that Podman and Kubernetes have not been re-probed on them.
+- The hint text, bubblewrap's own error, the command's output and exit code, Pi, Claude Code, Codex, your Codex sandbox and approval settings, extensions, options, the base image and the data layout are unchanged. The podman and PaaS code-server packages get the same change (PARITY_CONTRACT §2.4 shared file).
+
+### 繁體中文
+
+- Codex 沙箱提示（0.1.20 起）不再依賴 bubblewrap 錯誤訊息的確切文字。每次 Codex 要在沙箱裡執行指令前，外掛會先跑一個很小的 bubblewrap 測試；現在只要這個測試失敗、訊息裡有「Permission denied」，就會顯示提示，不管 bubblewrap 前後怎麼寫。以前 bubblewrap 一改字，提示就會悄悄失效。測試一律用 C locale 讀訊息，系統語言設成中文也不會讓提示消失。
+- Codex 用來檢查 bubblewrap 選項的 `bwrap --help`、`bwrap --version` 不再跑這個測試，也不會印提示。
+- 文件「Codex sandbox」一節改成只寫實際驗證過的內容：驗證過的 Codex 版本（0.167.0、0.172.0），以及 Podman、Kubernetes 在這兩個版本上還沒重新實測。
+- 提示文字、bubblewrap 自己的錯誤、指令輸出與結束碼、Pi、Claude Code、Codex、你的 Codex 沙箱與核准設定、擴充套件、選項、base image 與資料目錄結構都不變。podman 與 PaaS 的 code-server 套件做同樣的修改（PARITY_CONTRACT §2.4 共用檔）。
+
 ## 0.1.21
 
 - **`reset_pi_state` now runs once and really turns itself off.** It used to ask the Supervisor to save only `reset_pi_state: false`; the Supervisor checks a saved configuration against the whole option list and refused that one (other options are required), while the log still said "auto-reverted". The option stayed on, so every later start (restart, update, host reboot) wiped `/data/pi-agent` again, including logins made after the reset. Now the add-on saves all of its options with the switch off, reads them back, and logs the real outcome. If the switch still cannot be turned off, the log says so at error level and a receipt (`/data/.woow-reset-pi-state`) stops later starts from removing anything again until you turn the option off.
