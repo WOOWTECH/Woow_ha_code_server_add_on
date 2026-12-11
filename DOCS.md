@@ -63,7 +63,7 @@ Open the add-on from Home Assistant's **HTTPS** URL. On an HTTP LAN URL such as 
 Codex's own sandbox does not run inside this add-on. Home Assistant Supervisor starts add-ons under Docker's default AppArmor policy, and that policy denies mounts. Codex's sandbox uses bubblewrap (`bwrap`), whose first step is a mount, so a sandboxed Codex command fails before it starts:
 
 ```
-woow-codex: Codex's sandbox cannot start: this container's AppArmor policy denies mounts. See security/codex/README.md in this image's source repository (on Home Assistant: the add-on Documentation, section "Codex sandbox").
+woow-codex: Codex's sandbox cannot start: this container's security policy (for example AppArmor) denies mounts. See security/codex/README.md in this image's source repository (on Home Assistant: the add-on Documentation, section "Codex sandbox").
 bwrap: Failed to make / slave: Permission denied
 ```
 

@@ -58,8 +58,8 @@ test('real commands and unrecognized preflight failures pass through byte-for-by
   }
 });
 const MOUNT_DENIAL = 'bwrap: Failed to make / slave: Permission denied\n';
-const HINT = "woow-codex: Codex's sandbox cannot start: this container's AppArmor policy denies mounts. See security/codex/README.md in this image's source repository (on Home Assistant: the add-on Documentation, section \"Codex sandbox\").\n";
-test('a sandbox blocked by an AppArmor mount denial gets one hint line pointing to the docs', t => {
+const HINT = "woow-codex: Codex's sandbox cannot start: this container's security policy (for example AppArmor) denies mounts. See security/codex/README.md in this image's source repository (on Home Assistant: the add-on Documentation, section \"Codex sandbox\").\n";
+test('a sandbox blocked by a mount denial gets one hint line pointing to the docs', t => {
   const {dir, run} = fixture(t);
   const args = ['--unshare-user', '--ro-bind', '/', '/', '--', '/bin/sh', '-c', 'echo hi'];
   const r = run(args, {FIXTURE_PROBE_STDERR: MOUNT_DENIAL, FIXTURE_PROBE_STATUS: '1',
