@@ -68,7 +68,7 @@ woow-codex: Codex's sandbox cannot start: this container's security policy (for 
 bwrap: Failed to make / slave: Permission denied
 ```
 
-The first line comes from the add-on; the second is bubblewrap's own error. Codex's Landlock-only fallback is not an alternative: Codex 0.167 and later refuse it for workspace-limited modes.
+The first line comes from the add-on; the second is bubblewrap's own error. Codex's Landlock-only fallback is not an alternative: Codex refuses it for workspace-limited modes (verified on 0.167.0 and 0.172.0).
 
 This is a deliberate choice. Making the sandbox work would mean loosening the add-on's AppArmor confinement (a custom profile that allows mounts and user namespaces, or turning AppArmor off), and the Supervisor already runs add-ons without seccomp, so AppArmor is the remaining layer. The add-on keeps the default policy and requests no extra privileges.
 
@@ -77,7 +77,7 @@ What this means for you:
 - Commands you approve, or that Codex runs with escalated permissions, do run, with this add-on's full access (see Security above: treat it like a root shell on your Home Assistant). Read a command before you approve it.
 - Commands Codex would run inside its sandbox without asking fail with the error above. Codex does not get a restricted read-only or workspace-only mode here.
 - The add-on does not change your Codex sandbox or approval settings. Do not set `sandbox_mode = "danger-full-access"` to silence the error unless you accept that Codex then runs every command with the add-on's full access, without asking.
-- Outside Home Assistant (Docker, Podman, Kubernetes), the sandbox can work; see `security/codex/README.md`.
+- Outside Home Assistant, the sandbox works in Docker under an explicitly provisioned host profile; on Podman and Kubernetes it may work but has not yet been tested on these Codex versions. See `security/codex/README.md`.
 
 ## Migrating from the community `vscode` add-on mirror
 
