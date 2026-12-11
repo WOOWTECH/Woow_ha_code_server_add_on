@@ -291,7 +291,9 @@ jobs:
   # (not a required check). The image runs under the Store's mock Supervisor
   # the way the upgrade test runs it; the check shows whether a reset receipt,
   # reset_pi_state: true or a failed receipt lookup stops init-woow before
-  # code-server starts. Scenarios and verdicts: tests/stop-path/README.md.
+  # code-server starts, and whether pre-seeded /data/pi-agent and /data/claude
+  # are left exactly as they were. Scenarios and verdicts:
+  # tests/stop-path/README.md.
   stop-path:
     name: Reset stop path (built amd64 image)
     needs: build
@@ -299,7 +301,9 @@ jobs:
     # build.yml (which the Store requires) never runs this job.
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    # S0 (up to 6 min) and five stop scenarios (up to 10 min each) fit with
+    # the setup; the first run took 4 min.
+    timeout-minutes: 70
     permissions:
       contents: read
       actions: read

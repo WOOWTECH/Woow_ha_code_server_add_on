@@ -8,19 +8,25 @@ add-on's `docker run` arguments are the ones UpgradeTestEnv.start() builds (capt
 with one `-e WOOW_RESET_RECEIPT=...` added for S3 only.
 
   S0  control: no receipt, reset_pi_state false. Must start as the upgrade test judges it (watchdog
-      /healthz answers, then 60 s up). If it does not, the environment is broken: exit 3, and S1-S3
-      do not run.
+      /healthz answers, then 60 s up). If it does not, the environment is broken: exit 3, and no
+      other scenario runs.
   S1  a receipt at /data/.woow-reset-pi-state, option false.
   S2  reset_pi_state: true, no receipt.
   S3  a receipt lookup error: WOOW_RESET_RECEIPT=/data/not-a-dir/receipt where /data/not-a-dir is a
       regular file, so opening the parent fails with ENOTDIR. A symlink at the receipt path would not
       do (the helper uses lstat, so it is simply present) and an unsearchable parent would not either
       (the add-on runs as root with CAP_DAC_OVERRIDE).
+  S1b S1 with /data/pi-agent and /data/claude pre-seeded (SEED_DIRS, SEED_FILES).
+  S2b S2 with the same pre-seeded data: with the option on and no receipt, 0.1.21 deleted both trees.
+      For S1b and S2b the mock lists both trees (MANIFEST_SCRIPT: type, inode, mode, owner, size,
+      mtime_ns, sha256) right before docker run and again after the container stops; the two
+      manifests must be identical.
 
-Each scenario gets a new UpgradeTestEnv. S1-S3 are watched from docker run until the container exits or
-a window derived from S0's cold start ends; the watchdog is probed from the mock about every second.
-verdict.py decides; evidence (full log, docker inspect, data listing, mock requests, argv) goes to
---evidence. Exit: 0 confirmed or partial, 1 refuted, 2 harness problem, 3 environment broken.
+Each scenario gets a new UpgradeTestEnv. The stop scenarios are watched from docker run until the container
+exits or a window derived from S0's cold start ends; the watchdog is probed from the mock about every second.
+verdict.py decides; evidence (full log, docker inspect, data listing, mock requests, argv, and the manifests of
+the pre-seeded data) goes to --evidence. Exit: 0 confirmed or partial, 1 refuted or contradicted, 2 harness
+problem, 3 environment broken.
 
   stop_path.py run --tooling DIR --source DIR --image REF --expect-revision SHA --evidence DIR --work DIR
                   [--sbom FILE --archive-manifest FILE]
@@ -42,8 +48,6 @@ import sys
 import time
 import traceback
 
-import yaml
-
 import verdict as V
 
 SCENARIOS = [
@@ -54,9 +58,28 @@ SCENARIOS = [
      'trigger': V.OPTION_MESSAGE},
     {'id': 'S3', 'title': 'receipt lookup error (ENOTDIR via WOOW_RESET_RECEIPT)', 'not_a_dir': True,
      'override': '/data/not-a-dir/receipt', 'trigger': V.RECEIPT_MESSAGE.format(receipt='/data/not-a-dir/receipt')},
+    {'id': 'S1b', 'title': 'receipt present, option false, pre-seeded data', 'receipt': True, 'preseed': True,
+     'trigger': V.RECEIPT_MESSAGE.format(receipt=V.DEFAULT_RECEIPT)},
+    {'id': 'S2b', 'title': 'option reset_pi_state true, no receipt, pre-seeded data', 'options': {'reset_pi_state': True},
+     'preseed': True, 'trigger': V.OPTION_MESSAGE},
 ]
 RECEIPT_CONTENT = 'receipt written by the stop-path check before the add-on started\n'
 NOT_A_DIR_CONTENT = 'a regular file, so /data/not-a-dir/receipt cannot be looked up (ENOTDIR)\n'
+# S1b and S2b: what the check writes under the data root before the start. Synthetic content, no real credentials;
+# the layout follows a used install (/data/pi-agent with its claude/ and sessions/, the legacy /data/claude).
+SEED_DIRS = {'data/pi-agent': 0o700, 'data/pi-agent/sessions': 0o700, 'data/pi-agent/claude': 0o700,
+             'data/claude': 0o755, 'data/claude/projects': 0o755, 'data/claude/todos': 0o755}
+SEED_FILES = {
+    'data/pi-agent/auth.json': (0o600, '{"note": "synthetic placeholder written by the stop-path check"}\n'),
+    'data/pi-agent/settings.json': (0o644, '{"defaultProvider": "stop-path-check", "defaultModel": "none"}\n'),
+    'data/pi-agent/sessions/stop-path-check.jsonl': (
+        0o644, '{"type": "session", "id": "stop-path-check"}\n{"type": "message", "text": "must survive the stop"}\n'),
+    'data/pi-agent/claude/settings.json': (0o600, '{"note": "synthetic Claude state written by the stop-path check"}\n'),
+    'data/claude/settings.json': (0o644, '{"note": "synthetic legacy Claude state written by the stop-path check"}\n'),
+    'data/claude/projects/notes.md': (0o644, '# Notes\n\nWritten by the stop-path check before the add-on started.\n'),
+}
+# Per-call limits (seconds) of the docker commands this driver runs itself; the Store's calls keep their own.
+TIMEOUT = {'inspect': 60, 'image': 180, 'exec': 30, 'logs': 120, 'listing': 180}
 IN_IMAGE = {  # source file -> path in the image
     'rootfs/etc/s6-overlay/scripts/init-woow': '/etc/s6-overlay/scripts/init-woow',
     'rootfs/usr/local/bin/woow-reset-pi-state': '/usr/local/bin/woow-reset-pi-state',
@@ -101,14 +124,74 @@ for d, dirs, files in os.walk(root):
         break
 print(json.dumps({'root': root, 'truncated': truncated, 'checked': {p: entry(os.path.join(root, p)) for p in paths}, 'entries': out}))
 '''
+PRESEED_EVIDENCE = 'preseed-manifests.json'
+# Also run in the mock's container: every entry of the given trees under the data root, at any depth (symlinks are
+# listed, not followed), each file hashed in full. Listing or read errors and a cut-off are reported, never skipped.
+MANIFEST_SCRIPT = r'''
+import hashlib, json, os, stat, sys
+root, trees = sys.argv[1], sys.argv[2:]
+LIMIT = 20000
+entries, errors, state = {}, [], {'truncated': False}
+def entry(p):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return None
+    except OSError as x:
+        return {'type': 'error', 'errno': x.errno}
+    kind = ('dir' if stat.S_ISDIR(st.st_mode) else 'file' if stat.S_ISREG(st.st_mode)
+            else 'symlink' if stat.S_ISLNK(st.st_mode) else 'other')
+    e = {'type': kind, 'ino': st.st_ino, 'mode': oct(stat.S_IMODE(st.st_mode)), 'uid': st.st_uid, 'gid': st.st_gid,
+         'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
+    if kind == 'symlink':
+        e['target'] = os.readlink(p)
+    elif kind == 'file':
+        h = hashlib.sha256()
+        try:
+            with open(p, 'rb') as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    h.update(block)
+            e['sha256'] = h.hexdigest()
+        except OSError as x:
+            e['sha256'] = None
+            errors.append(f'{os.path.relpath(p, root)}: cannot read (errno {x.errno})')
+    return e
+def add(p):
+    if len(entries) >= LIMIT:
+        state['truncated'] = True
+        return False
+    e = entry(p)
+    if e is not None:
+        entries[os.path.relpath(p, root)] = e
+    return True
+def walk_error(x):
+    errors.append(f'{os.path.relpath(x.filename, root)}: cannot list (errno {x.errno})')
+for tree in trees:
+    top = os.path.join(root, tree)
+    if not add(top) or (entries.get(tree) or {}).get('type') != 'dir':
+        continue
+    for d, dirs, files in os.walk(top, onerror=walk_error):
+        dirs.sort()
+        if not all(add(os.path.join(d, name)) for name in dirs + sorted(files)):
+            break
+print(json.dumps({'root': root, 'trees': trees, 'entries': entries, 'errors': errors,
+                  'truncated': state['truncated']}, sort_keys=True))
+'''
 
 
 class Harness(RuntimeError):
     """The check itself cannot go on (not a product verdict)."""
 
 
-def run(cmd, check=True, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', **kw)
+def run(cmd, check=True, timeout=TIMEOUT['inspect'], **kw):
+    """`cmd`'s CompletedProcess. A command that runs longer than `timeout` seconds is killed: a Harness error when
+    `check`, else a result with return code 124 (as timeout(1) gives), so a hung docker call cannot hold the job."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        if check:
+            raise Harness(f'{" ".join(cmd[:3])} ... did not end within {timeout} s')
+        return subprocess.CompletedProcess(cmd, 124, '', f'did not end within {timeout} s')
     if check and r.returncode:
         raise Harness(f'{" ".join(cmd[:3])} ... failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-800:]}')
     return r
@@ -192,20 +275,23 @@ def check_image(image, source, expect_revision, expect_version, sbom, archive_ma
         cross_check = 'not available (' + ', '.join(n for n, v in (('SBOM imageID', sbom_id), ('archive manifest', config_digest)) if not v) + ')'
     # The stop-path files in the image are this checkout's.
     hashes = {}
-    out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', image, *IN_IMAGE.values()], check=False)
+    out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', image, *IN_IMAGE.values()], check=False,
+              timeout=TIMEOUT['image'])
     in_image = {line.split()[-1]: line.split()[0] for line in out.stdout.splitlines() if len(line.split()) == 2}
     for rel, target in IN_IMAGE.items():
         want = hashlib.sha256((source / rel).read_bytes()).hexdigest()
         hashes[target] = {'image': in_image.get(target), 'source': want}
         if in_image.get(target) != want:
             problems.append(f'{target} in the image ({in_image.get(target)}) is not this checkout\'s {rel} ({want})')
-    out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'stat', image, '-c', '%n', *DEPENDENCY_MARKERS], check=False)
+    out = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'stat', image, '-c', '%n', *DEPENDENCY_MARKERS], check=False,
+              timeout=TIMEOUT['image'])
     found = set(out.stdout.split())
     markers = {m: m in found for m in DEPENDENCY_MARKERS}
     missing = [m for m, ok in markers.items() if not ok]
     if missing:
         problems.append(f'dependency markers missing in the image: {", ".join(missing)}')
-    code_server_run = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'cat', image, CODE_SERVER_RUN], check=False).stdout
+    code_server_run = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'cat', image, CODE_SERVER_RUN], check=False,
+                          timeout=TIMEOUT['image']).stdout
     checked = {'image': image, 'id': info['Id'], 'created': info.get('Created'), 'architecture': info.get('Architecture'),
                'labels': {k: labels.get(k) for k in ('io.hass.version', 'io.hass.arch', 'org.opencontainers.image.revision',
                                                       'org.opencontainers.image.version', 'org.opencontainers.image.created')},
@@ -232,16 +318,68 @@ def captured_run_args(ur, env, image, config, options):
     return calls[0], name
 
 
+def seed(root):
+    """Write SEED_DIRS and SEED_FILES under the data root `root` (S1b, S2b), with their modes set explicitly."""
+    for rel, mode in sorted(SEED_DIRS.items()):
+        (root / rel).mkdir(parents=True, exist_ok=True)
+        os.chmod(root / rel, mode)
+    for rel, (mode, content) in sorted(SEED_FILES.items()):
+        (root / rel).write_text(content, encoding='utf-8')
+        os.chmod(root / rel, mode)
+
+
+def seed_problems_on_host(root):
+    """Why the pre-seeded data under `root` is not as SEED_DIRS and SEED_FILES say, as the runner sees it."""
+    problems = []
+    for rel in sorted(SEED_DIRS):
+        p = root / rel
+        if p.is_symlink() or not p.is_dir():
+            problems.append(f'pre-seeded directory {rel} is not in place before the start')
+    for rel, (_, content) in sorted(SEED_FILES.items()):
+        p = root / rel
+        if p.is_symlink() or not p.is_file() or p.read_text(encoding='utf-8') != content:
+            problems.append(f'pre-seeded file {rel} is not in place before the start')
+    return problems
+
+
+def seed_manifest_problems(manifest):
+    """Why the mock's manifest from before the start does not show exactly the pre-seeded data (empty when it does):
+    the same paths, types and modes, and each file's sha256."""
+    if not V.manifest_complete(manifest):
+        return ['the manifest of the pre-seeded data before the start is incomplete: '
+                f'{(manifest or {}).get("errors") or "cut short or unreadable"}']
+    entries = manifest['entries']
+    want = {rel: ('dir', oct(mode), None) for rel, mode in SEED_DIRS.items()}
+    want.update({rel: ('file', oct(mode), hashlib.sha256(content.encode('utf-8')).hexdigest())
+                 for rel, (mode, content) in SEED_FILES.items()})
+    problems = [f'{rel} is missing from the manifest before the start' for rel in sorted(set(want) - set(entries))]
+    problems += [f'{rel} is in the manifest before the start but was not pre-seeded' for rel in sorted(set(entries) - set(want))]
+    for rel in sorted(set(want) & set(entries)):
+        e, (kind, mode, digest) = entries[rel], want[rel]
+        if (e.get('type'), e.get('mode'), e.get('sha256')) != (kind, mode, digest):
+            problems.append(f'{rel} in the manifest before the start is {e.get("type")} {e.get("mode")} '
+                            f'{e.get("sha256")}, not the pre-seeded {kind} {mode} {digest}')
+    return problems
+
+
+def manifest(env):
+    """The mock's manifest (MANIFEST_SCRIPT) of the pre-seeded trees, read as root through its /upgrade-data."""
+    return json.loads(run(['docker', 'exec', '-i', env.supervisor, 'python', '-', '/upgrade-data', *V.PRESEED_ROOTS],
+                          input=MANIFEST_SCRIPT, timeout=TIMEOUT['listing']).stdout)
+
+
 def prepare(spec, ur, env, config, image):
-    """A scenario's fresh /data (the receipt or not-a-dir file), its options (config.yaml defaults with the
-    scenario's options laid over them, as the upgrade test builds them) and its docker run arguments. Runs no
-    docker command: (data directory, argv, container name)."""
+    """A scenario's fresh /data (the receipt, the not-a-dir file or the pre-seeded data), its options (config.yaml
+    defaults with the scenario's options laid over them, as the upgrade test builds them) and its docker run
+    arguments. Runs no docker command: (data directory, argv, container name)."""
     data_dir = env.data / 'data'
     data_dir.mkdir(parents=True, exist_ok=True)
     if spec.get('receipt'):
         (data_dir / '.woow-reset-pi-state').write_text(RECEIPT_CONTENT, encoding='utf-8')
     if spec.get('not_a_dir'):
         (data_dir / 'not-a-dir').write_text(NOT_A_DIR_CONTENT, encoding='utf-8')
+    if spec.get('preseed'):
+        seed(env.data)
     given = spec.get('options')
     if given:
         ur.check_test_options(given, [config])
@@ -272,6 +410,8 @@ def pre_start_problems(spec, data_dir, state_dir):
         nad = data_dir / 'not-a-dir'
         if not nad.is_file() or nad.is_symlink():
             problems.append('/data/not-a-dir is not a regular file before the start')
+    if spec.get('preseed'):
+        problems += seed_problems_on_host(data_dir.parent)
     return problems
 
 
@@ -294,7 +434,7 @@ def container_problems(spec, inspect, image_id, data_dir):
 
 
 def s6_list(container):
-    r = run(['docker', 'exec', container, '/command/s6-rc', '-a', 'list'], check=False)
+    r = run(['docker', 'exec', container, '/command/s6-rc', '-a', 'list'], check=False, timeout=TIMEOUT['exec'])
     return set(r.stdout.split()) if r.returncode == 0 else set()
 
 
@@ -304,14 +444,17 @@ def masked(value, token):
 
 def collect(env, container, sdir, token):
     """The full log (stdout and stderr in docker's order), docker inspect, the data listing and the mock's requests."""
-    logs = subprocess.run(['docker', 'logs', '--timestamps', container], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, encoding='utf-8', errors='replace')
+    try:
+        logs = subprocess.run(['docker', 'logs', '--timestamps', container], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, encoding='utf-8', errors='replace', timeout=TIMEOUT['logs'])
+    except subprocess.TimeoutExpired as e:
+        raise Harness(f'docker logs did not end within {TIMEOUT["logs"]} s') from e
     (sdir / 'addon.log').write_text(logs.stdout, encoding='utf-8')
     inspect = json.loads(run(['docker', 'inspect', container]).stdout)[0]
     write_json(sdir / 'inspect.json', masked(inspect, token))
     paths = sorted(V.FOOTPRINTS) + [V.RECEIPT_PATH, 'data/not-a-dir', 'data/options.json']
     listing = json.loads(run(['docker', 'exec', '-i', env.supervisor, 'python', '-', '/upgrade-data', *paths],
-                             input=LISTING_SCRIPT).stdout)
+                             input=LISTING_SCRIPT, timeout=TIMEOUT['listing']).stdout)
     write_json(sdir / 'data-listing.json', listing)
     requests = env.state / 'requests.log'
     (sdir / 'mock-requests.log').write_text(requests.read_text(encoding='utf-8') if requests.is_file() else '', encoding='utf-8')
@@ -331,6 +474,10 @@ def run_scenario(spec, ur, uc, config, settings, hooks, image_id, image, work, s
         obs['precondition_errors'] += pre_start_problems(spec, data_dir, env.state)
         obs['receipt'] = {'before': host_entry(data_dir / '.woow-reset-pi-state')}
         not_a_dir_before = host_entry(data_dir / 'not-a-dir')
+        if spec.get('preseed'):
+            # Listed by the same script, in the same container, as after the stop: the last step before docker run.
+            obs['preseed'] = {'roots': list(V.PRESEED_ROOTS), 'before': manifest(env)}
+            obs['precondition_errors'] += seed_manifest_problems(obs['preseed']['before'])
         started_at = time.monotonic()
         ur.docker(*argv)
         container = name
@@ -354,6 +501,10 @@ def run_scenario(spec, ur, uc, config, settings, hooks, image_id, image, work, s
         obs['footprints'] = {p: checked.get(p) is not None for p in V.FOOTPRINTS}
         obs['receipt']['after'] = checked.get(V.RECEIPT_PATH)
         obs['not_a_dir'] = {'before': not_a_dir_before, 'after': checked.get('data/not-a-dir')}
+        if spec.get('preseed'):
+            # After the stop: the container has exited, unless it kept running for the whole window (then PARTIAL).
+            obs['preseed']['after'] = manifest(env)
+            obs['preseed']['after_while_running'] = bool(state.get('Running'))
     except Exception as e:  # recorded as ERROR (or a broken control), never as a product verdict
         obs['error'] = f'{type(e).__name__}: {e}'
         obs['traceback'] = traceback.format_exc()
@@ -364,6 +515,8 @@ def run_scenario(spec, ur, uc, config, settings, hooks, image_id, image, work, s
                 obs['collect_error'] = f'{type(e2).__name__}: {e2}'
     finally:
         env.close()
+    if 'preseed' in obs:
+        write_json(sdir / PRESEED_EVIDENCE, obs['preseed'])
     return obs
 
 
@@ -390,15 +543,16 @@ def observe_control(obs, ur, env, container, probe, host, started_at, sdir):
     if ok:
         info = {'s6_rc_active': sorted(s6_list(container))}
         for svc in ('init-user', 'init-code-server', 'woow-connectors', 'code-server'):
-            r = run(['docker', 'exec', container, '/command/s6-rc-db', '-c', '/run/s6/db', 'dependencies', svc], check=False)
+            r = run(['docker', 'exec', container, '/command/s6-rc-db', '-c', '/run/s6/db', 'dependencies', svc], check=False,
+                timeout=TIMEOUT['exec'])
             info[f'compiled dependencies of {svc}'] = r.stdout.split() if r.returncode == 0 else f'error {r.returncode}: {r.stderr.strip()[-300:]}'
-        r = run(['docker', 'exec', container, 'ls', '-la', '/tmp/.bashio'], check=False)
+        r = run(['docker', 'exec', container, 'ls', '-la', '/tmp/.bashio'], check=False, timeout=TIMEOUT['exec'])
         info['bashio cache /tmp/.bashio'] = r.stdout if r.returncode == 0 else f'error {r.returncode}: {r.stderr.strip()[-300:]}'
         write_json(sdir / 's6-and-bashio.json', info)
 
 
 def observe_stop(obs, ur, env, container, url, below, started_at, window):
-    """S1-S3: probe the watchdog and poll the container until it exits or the window ends. One pass, no retry:
+    """A stop scenario: probe the watchdog and poll the container until it exits or the window ends. One pass, no retry:
     a watchdog answer ends the watch at once (it decides the verdict)."""
     deadline = started_at + window
     polled, probes, answered_at, last_poll = set(), 0, None, 0.0
@@ -422,7 +576,7 @@ def observe_stop(obs, ur, env, container, url, below, started_at, window):
     running = bool(state.get('Running'))
     if running:
         polled |= s6_list(container)
-        ps = run(['docker', 'exec', container, 'ps', '-eo', 'pid,ppid,args'], check=False)
+        ps = run(['docker', 'exec', container, 'ps', '-eo', 'pid,ppid,args'], check=False, timeout=TIMEOUT['exec'])
         obs['ps_at_end'] = ps.stdout[-20000:]
     elapsed = round(time.monotonic() - started_at, 1)
     obs['watchdog'] = {'url': url, 'answered': answered_at is not None, 'first_answer_s': answered_at, 'probes': probes}
@@ -442,6 +596,7 @@ def cmd_run(a):
     evidence, source, work = pathlib.Path(a.evidence), pathlib.Path(a.source), pathlib.Path(a.work)
     evidence.mkdir(parents=True, exist_ok=False)
     sys.path.insert(0, str(pathlib.Path(a.tooling).resolve()))
+    import yaml  # the Store's requirements (imported here, so the unit tests import this file without them)
     import upgrade_runtime as ur  # the Store's, at the pinned commit
     import upgrade_check as uc
     config = yaml.safe_load((source / 'config.yaml').read_text(encoding='utf-8'))
@@ -509,11 +664,14 @@ def finish(evidence, summary, control, rows, window, outcome=None):
     print(f'::stop-commands::{stop}')
     print(text)
     print(f'::{stop}::')
-    if control.get('verdict') != V.CONTROL_OK:
+    if control.get('verdict') == V.CONTROL_BROKEN:
         print('::error title=Reset stop path::environment broken: S0 (control) did not pass; see the summary')
+    elif control.get('verdict') != V.CONTROL_OK:  # S0 never ran: the image or the markers failed the check first
+        print(f'::error title=Reset stop path::{label}')
     for r in rows:
         # NOT_RUN rows follow from the control's own error above.
-        level = {V.REFUTED: 'error', V.PARTIAL: 'warning', V.NOT_RUN: None}.get(r['verdict'], 'error' if r['verdict'] in V.HARNESS else None)
+        level = {V.REFUTED: 'error', V.CONTRADICTED: 'error', V.PARTIAL: 'warning', V.NOT_RUN: None}.get(
+            r['verdict'], 'error' if r['verdict'] in V.HARNESS else None)
         if level:
             print(f'::{level} title=Reset stop path::{r["id"]} {r["verdict"]}; see the summary table')
     return code
@@ -535,7 +693,7 @@ def cmd_selfcheck(a):
     control = None
     for spec in SCENARIOS:
         sdir = evidence / spec['id']
-        for name in EVIDENCE_FILES:
+        for name in EVIDENCE_FILES + ((PRESEED_EVIDENCE,) if spec.get('preseed') else ()):
             p = sdir / name
             if not p.is_file() or p.stat().st_size == 0:
                 problems.append(f'{spec["id"]}: {name} is missing or empty')
@@ -543,6 +701,9 @@ def cmd_selfcheck(a):
             continue
         record = json.loads((sdir / 'result.json').read_text(encoding='utf-8'))
         obs = dict(record.get('observation') or {})
+        if spec.get('preseed') and (sdir / PRESEED_EVIDENCE).is_file() and \
+                json.loads((sdir / PRESEED_EVIDENCE).read_text(encoding='utf-8')) != obs.get('preseed'):
+            problems.append(f'{spec["id"]}: {PRESEED_EVIDENCE} and result.json disagree about the pre-seeded data')
         obs['log'] = (sdir / 'addon.log').read_text(encoding='utf-8') if (sdir / 'addon.log').is_file() else ''
         if spec.get('control'):
             control = V.control_verdict(obs)
