@@ -134,7 +134,9 @@ docker command the driver runs itself has its own time limit.
 
 Verdicts (`verdict.py`; log lines are matched whole against the strings in
 `init-woow` and `woow-reset-pi-state`, and the run fails if the source no
-longer contains them):
+longer contains them; the helper's two stop messages, which end with a pointer
+to the Documentation's "Recovering from a stopped start" section, must each be
+a whole `echo ... >&2` line of the helper, quotes included):
 
 - **CONFIRMED**: stopped as documented. The messages are logged, there is no
   `done` line and no step-4 line (stopped at the first check), no watchdog
@@ -192,7 +194,11 @@ Supervisor's update, backup or restore.
     python3 -m unittest discover -s tests/stop-path -p 'test_*.py'
 
 `test_verdict.py` tests the verdicts on synthetic observations and the
-listing script on real files. With `STOP_PATH_TOOLING` (the Store's
+listing script on real files, and runs the checkout's reset helper on a
+temporary receipt path to check that it prints exactly the pinned stop
+messages. That run and the source checks read the checkout the tests run in;
+in CI that is the pull request's merge commit, so they check the base
+branch's current helper and `init-woow`. With `STOP_PATH_TOOLING` (the Store's
 `.addon-sync` at the pinned commit) the setup tests and `test_driver_glue.py`
 also run: the driver's scenario functions with the Store's `UpgradeTestEnv`
 and a fake `docker` (`fake_docker.py`, first on `PATH`; no container runs),

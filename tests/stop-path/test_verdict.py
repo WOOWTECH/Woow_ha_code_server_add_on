@@ -171,6 +171,10 @@ class LogParsing(unittest.TestCase):
         lines = V.analyze_log(log(msg))['lines']
         self.assertTrue(V.has_line(lines, msg))
         self.assertFalse(V.has_line(lines, V.RECEIPT_MESSAGE.format(receipt='/data/not-a-dir/receipt')))
+        # Without the pointer to the recovery section (the wording before it was added), or with text after it.
+        self.assertTrue(msg.endswith(' ' + V.RECOVERY_POINTER))
+        for other in (msg[:-len(' ' + V.RECOVERY_POINTER)], msg + ' More.'):
+            self.assertFalse(V.has_line(V.analyze_log(log(other))['lines'], msg), other)
 
     def test_s6_and_markers(self):
         a = V.analyze_log(CONTROL_LOG)
@@ -1022,6 +1026,45 @@ class SourceStrings(unittest.TestCase):
         self.assertTrue(V.source_strings_problems(init_woow, helper.replace('is present, or', 'exists, or')))
         self.assertTrue(V.source_strings_problems(init_woow, helper.replace('WOOW_RESET_RECEIPT', 'RECEIPT')))
         self.assertTrue(V.source_strings_problems(init_woow, helper, "bashio::log.info 'Launching code-server'"))
+
+    def test_the_stop_messages_must_be_whole_source_lines(self):
+        init_woow, helper = self.read()
+        for name, line, pointer in (('option', V.OPTION_SOURCE, ' ' + V.RECOVERY_POINTER),
+                                    ('receipt', V.RECEIPT_SOURCE, ' ' + V.RECOVERY_POINTER.replace('"', '\\"'))):
+            word = line[len('echo '):-len(' >&2')]
+            variants = {'without the pointer': line.replace(pointer, '', 1),
+                        'text appended': line.replace(word, word[:-1] + ' More.' + word[-1], 1),
+                        'text prepended': line.replace(word, word[0] + 'Note: ' + word[1:], 1),
+                        'printed to stdout': line[:-len(' >&2')],
+                        'on a longer line': line + ' || true'}
+            if name == 'receipt':
+                variants['quotes not escaped'] = line.replace('\\"', '"')
+            self.assertIn(line, helper)
+            for variant, text in variants.items():
+                with self.subTest(f'{name}: {variant}'):
+                    changed = helper.replace(line, text, 1)
+                    self.assertNotEqual(changed, helper)
+                    problems = V.source_strings_problems(init_woow, changed)
+                    self.assertTrue(any('no longer has the line' in p for p in problems), problems)
+
+    @unittest.skipUnless(shutil.which('sh') and shutil.which('python3'), 'needs sh and python3')
+    def test_the_helper_prints_the_pinned_messages(self):
+        """This checkout's helper, run on a temporary receipt path: each stop prints exactly the pinned line on stderr.
+        (0.1.22's helper deletes nothing and never calls Supervisor.)"""
+        helper = REPO / 'rootfs/usr/local/bin/woow-reset-pi-state'
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = pathlib.Path(tmp, '.woow-reset-pi-state')
+            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'WOOW_RESET_RECEIPT': str(receipt)}
+
+            def helper_run(arg):
+                r = subprocess.run(['sh', str(helper), arg], env=env, capture_output=True, text=True, timeout=60)
+                return r.returncode, r.stdout, r.stderr
+
+            self.assertEqual((0, 'idle\n', ''), helper_run('false'))  # baseline: no receipt, no message
+            receipt.write_text('x\n')
+            self.assertEqual((1, '', V.RECEIPT_MESSAGE.format(receipt=receipt) + '\n'), helper_run('false'))
+            self.assertEqual((1, '', V.OPTION_MESSAGE + '\n'), helper_run('true'))
+            self.assertEqual('x\n', receipt.read_text())
 
     def test_the_step_4_line_must_sit_between_the_first_two_checks(self):
         init_woow, helper = self.read()

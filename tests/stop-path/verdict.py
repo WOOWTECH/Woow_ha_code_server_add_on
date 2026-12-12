@@ -6,10 +6,12 @@ test_verdict.py runs them on synthetic logs.
 
 Log markers are the exact strings of rootfs/etc/s6-overlay/scripts/init-woow
 and rootfs/usr/local/bin/woow-reset-pi-state; source_strings_problems() fails
-the run when the source no longer contains them verbatim, so a reworded
-message cannot turn into a false verdict. The upgrade scenarios (U1, U2, U2b)
-also match lines of the released 0.1.21; old_source_strings_problems() checks
-them against the 0.1.21 source the job checks out.
+the run when the source no longer contains them verbatim (the helper's two
+stop messages as whole lines that echo them, quotes included), so a reworded
+or extended message cannot turn into a false verdict. The upgrade scenarios
+(U1, U2, U2b) also match lines of the released 0.1.21;
+old_source_strings_problems() checks them against the 0.1.21 source the job
+checks out.
 """
 from __future__ import annotations
 
@@ -21,11 +23,35 @@ import time
 
 # --- exact strings -----------------------------------------------------------
 DEFAULT_RECEIPT = '/data/.woow-reset-pi-state'
-# woow-reset-pi-state: written to stderr as is (init-woow runs `exec 2>&1`).
+# woow-reset-pi-state: written to stderr as is (init-woow runs `exec 2>&1`). Both stop messages end with a pointer to
+# the add-on Documentation's recovery section.
+RECOVERY_POINTER = 'See the add-on Documentation, section "Recovering from a stopped start".'
 RECEIPT_MESSAGE = ('reset_pi_state: receipt {receipt} is present, or looking it up failed (state unknown); '
-                   'start stopped for review. The receipt is left as it is.')
+                   'start stopped for review. The receipt is left as it is. ' + RECOVERY_POINTER)
 OPTION_MESSAGE = ('reset_pi_state: the option is on, but the automatic reset is disabled; start stopped. '
-                  'Turn off the reset_pi_state option in the add-on configuration, then start the add-on again.')
+                  'Turn off the reset_pi_state option in the add-on configuration, then start the add-on again. '
+                  + RECOVERY_POINTER)
+
+
+def sh_single_quoted(text):
+    """`text` as one single-quoted shell word (printed as is)."""
+    if "'" in text:
+        raise ValueError(f'cannot single-quote {text!r}')
+    return f"'{text}'"
+
+
+def sh_double_quoted(template, **fields):
+    """`template` as one double-quoted shell word: \\ " $ and ` escaped, then each {field} put in as given (a shell
+    expansion such as ${receipt}). Printed, the word is the template with the fields expanded."""
+    return '"' + re.sub(r'([\\"$`])', r'\\\1', template).format(**fields) + '"'
+
+
+# How the helper's source prints them: the option message as one single-quoted word, the receipt message as one
+# double-quoted word that expands ${receipt} (its double quotes written \"), each echoed to stderr. A source line must
+# be exactly that (indentation aside), quotes included, so text added before or after a message is caught here as
+# well as by the log match.
+OPTION_SOURCE = f'echo {sh_single_quoted(OPTION_MESSAGE)} >&2'
+RECEIPT_SOURCE = f'echo {sh_double_quoted(RECEIPT_MESSAGE, receipt="${receipt}")} >&2'
 # init-woow: logged through bashio ("[hh:mm:ss] LEVEL: message").
 STOP_LINE = ('init-woow: start stopped for review by the reset_pi_state check '
              '(the reset_pi_state message above gives the reason)')
@@ -185,10 +211,10 @@ def source_strings_problems(init_woow, helper, code_server_run=None):
     """Why the exact strings above are no longer in the source (empty when they all are). `code_server_run`: the
     image's upstream code-server/run, when read (stop_path.py reads it from the image)."""
     problems = []
-    for text, where in ((RECEIPT_MESSAGE.format(receipt='${receipt}'), 'woow-reset-pi-state'),
-                        (OPTION_MESSAGE, 'woow-reset-pi-state')):
-        if text not in helper:
-            problems.append(f'{where} no longer prints {text!r}')
+    helper_lines = {line.strip() for line in helper.splitlines()}
+    for text in (RECEIPT_SOURCE, OPTION_SOURCE):
+        if text not in helper_lines:
+            problems.append(f'woow-reset-pi-state no longer has the line {text!r}')
     for text in (f'bashio::log.error "{STOP_LINE}"', f'bashio::log.info "{DONE_LINE}"'):
         if text not in init_woow:
             problems.append(f'init-woow no longer has {text!r}')
