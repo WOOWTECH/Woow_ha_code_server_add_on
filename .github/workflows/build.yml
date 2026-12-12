@@ -287,6 +287,163 @@ jobs:
       sbom_artifact: upgrade-comparison-sbom-*
       image_artifact: upgrade-comparison-image-*
 
+  # The reset stop path (added in 0.1.22), checked on every PR's built amd64
+  # image (not a required check). The image runs under the Store's mock
+  # Supervisor the way the upgrade test runs it; the check shows whether a
+  # reset receipt, reset_pi_state: true or a failed receipt lookup stops
+  # init-woow before code-server starts, and whether pre-seeded /data/pi-agent
+  # and /data/claude are left exactly as they were. The upgrade scenarios then
+  # run the released 0.1.21 image (pinned by digest) and this PR's image on the
+  # same data: the update procedure (U1) and an install stuck on 0.1.21's
+  # receipt (U2, U2b). The log lines are matched against the reset helper and
+  # init-woow of the PR's merge commit, so a PR that changes their stop
+  # messages or checks updates tests/stop-path in the same PR.
+  # Scenarios and verdicts: tests/stop-path/README.md.
+  stop-path:
+    name: Reset stop path (built amd64 image)
+    needs: build
+    # PRs only. Only a PR build keeps the amd64 image and uploads it as the
+    # upgrade-comparison-image artifact this job tests; a push to main builds
+    # only a version without a Release and pushes its image to GHCR, so a run
+    # there would test an image that is already published. main changes only
+    # through a PR (AGENTS.md), where this job runs on the merge commit's
+    # image; Release (push to main only) does not wait for it.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    # S0 (up to 6 min), five stop scenarios (up to 10 min each) and three
+    # upgrade scenarios (0.1.21 up to 6 min, then this PR's image up to 10 min
+    # each) fit with the setup and the 0.1.21 pull; the first run with all of
+    # them took 10 min.
+    timeout-minutes: 110
+    permissions:
+      contents: read
+      actions: read
+    env:
+      COMPONENT: woow_ha_code_server
+      # Woow_HA_App_Store's .addon-sync (upgrade_runtime.py, mock_supervisor.py)
+      # is imported, not copied; its Python API is internal, so it is pinned.
+      STORE_SHA: 9c28e149b713c91dce2673b8c8ef4cdd2696d350
+      # The released 0.1.21 (tag v0.1.21): its commit, and its public amd64
+      # image pinned by the digest GHCR serves for the 0.1.21 tag.
+      OLD_REVISION: 1ff96e608d8803b3603b924ddfcca2a00e04fd34
+      OLD_IMAGE: ghcr.io/woowtech/woow-ha-code-server-amd64@sha256:5d9de28db60d9e9a84aa34b758d71ac298e2d0b3a8854714eaafa1f5baa50a58
+      EVIDENCE: ${{ github.workspace }}/stop-path-evidence
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Checkout the Store's upgrade-test tooling at the pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: WOOWTECH/Woow_HA_App_Store
+          ref: 9c28e149b713c91dce2673b8c8ef4cdd2696d350
+          path: tooling
+          sparse-checkout: .addon-sync
+          persist-credentials: false
+
+      - name: Checkout the released 0.1.21 at its commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 1ff96e608d8803b3603b924ddfcca2a00e04fd34
+          path: released-0.1.21
+          sparse-checkout: rootfs
+          persist-credentials: false
+
+      - name: Check the pinned commits and install the Store's Python requirements
+        run: |
+          set -euo pipefail
+          test "$(git -C tooling rev-parse HEAD)" = "${STORE_SHA}"
+          test "$(git -C released-0.1.21 rev-parse HEAD)" = "${OLD_REVISION}"
+          python3 -m pip install -r tooling/.addon-sync/requirements.txt
+
+      - name: Unit tests of the verdicts, the scenario setup and the driver glue
+        env:
+          STOP_PATH_TOOLING: ${{ github.workspace }}/tooling/.addon-sync
+          STOP_PATH_OLD_SOURCE: ${{ github.workspace }}/released-0.1.21
+        run: python3 -m unittest discover -s source/tests/stop-path -p 'test_*.py' -v
+
+      - name: Find this run's image artifact
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # This run only: the attempt whose Build (amd64) uploaded the image,
+          # this one or, after "Re-run failed jobs", the latest earlier one.
+          prefix="upgrade-comparison-image-${COMPONENT}-attempt-"
+          attempt="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.expired | not) | .name | select(startswith(\"${prefix}\")) | ltrimstr(\"${prefix}\")" \
+            | awk -v max="${GITHUB_RUN_ATTEMPT}" '$1 ~ /^[0-9]+$/ && $1 + 0 <= max + 0' | sort -n | tail -n 1)"
+          if [ -z "${attempt}" ]; then
+            echo "::error title=Reset stop path::environment broken: this run has no ${prefix}N artifact, so there is no built image to test"
+            exit 1
+          fi
+          echo "attempt=${attempt}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upgrade-comparison-image-${{ env.COMPONENT }}-attempt-${{ steps.artifact.outputs.attempt }}
+          path: ${{ runner.temp }}/image
+
+      - name: Download the SBOM of the same build (image ID cross-check)
+        # Only a cross-check: the labels and the in-image file hashes are required.
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upgrade-comparison-sbom-${{ env.COMPONENT }}-attempt-${{ steps.artifact.outputs.attempt }}
+          path: ${{ runner.temp }}/sbom
+
+      - name: Load the image
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/image/${COMPONENT}.tar"
+          # manifest.json names the config digest that the SBOM's imageID is compared with.
+          tar -xOf "${archive}" manifest.json > "${RUNNER_TEMP}/archive-manifest.json" \
+            || echo "::warning title=Reset stop path::the image archive has no manifest.json; the SBOM cross-check is skipped"
+          out="$(docker load -i "${archive}")"
+          printf '%s\n' "${out}"
+          rm -f "${archive}"
+          grep -Fxq "Loaded image: upgrade-comparison/${COMPONENT}:new" <<< "${out}"
+
+      - name: Pull the released 0.1.21 image (pinned by digest)
+        id: pull-old
+        # Public on GHCR: no credentials. The driver checks its labels, the
+        # digest and its reset files against the released commit. A failed
+        # pull does not skip the stop scenarios: the run step gets this step's
+        # outcome and gives U1, U2 and U2b NOT_RUN, which fails the job.
+        continue-on-error: true
+        run: docker pull "${OLD_IMAGE}"
+
+      - name: Run the stop-path scenarios
+        env:
+          OLD_PULL: ${{ steps.pull-old.outcome }}
+        run: >-
+          python3 source/tests/stop-path/stop_path.py run
+          --tooling tooling/.addon-sync --source source
+          --image "upgrade-comparison/${COMPONENT}:new" --expect-revision "${GITHUB_SHA}"
+          --sbom "${RUNNER_TEMP}/sbom/${COMPONENT}.syft.json"
+          --archive-manifest "${RUNNER_TEMP}/archive-manifest.json"
+          --old-image "${OLD_IMAGE}" --old-source released-0.1.21 --old-revision "${OLD_REVISION}"
+          --old-pull "${OLD_PULL}"
+          --evidence "${EVIDENCE}" --work "${RUNNER_TEMP}/stop-path-work"
+
+      - name: Self-check the evidence
+        if: always()
+        run: python3 source/tests/stop-path/stop_path.py selfcheck --evidence "${EVIDENCE}"
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reset-stop-path-evidence-attempt-${{ github.run_attempt }}
+          path: stop-path-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
   # Both architecture images are pushed: publish the Release the App Store
   # ships. The shared workflow tags v<version> and skips a released version.
   release:
