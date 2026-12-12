@@ -100,7 +100,7 @@ tests/
   smoke-container.sh / smoke-acp.sh / smoke-pi-integration.sh   same assertions as the other two repos
   smoke-addon.sh                 checks the add-on's own state via the Supervisor REST API
   smoke-acp-webview.md           the manual 2-minute browser gate
-translations/{en,zh-tw}.yaml     HA UI strings for every option
+translations/{en,zh-Hant}.yaml   HA UI strings for every option
 .github/workflows/build.yml      amd64 + aarch64 CI, ghcr on push/release, shared-hash verification gate
 ```
 

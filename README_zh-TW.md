@@ -99,7 +99,7 @@ tests/
   smoke-container.sh / smoke-acp.sh / smoke-pi-integration.sh   跟另外兩個 repo 相同的斷言
   smoke-addon.sh                 透過 Supervisor REST API 檢查 add-on 自己的狀態
   smoke-acp-webview.md           兩分鐘的手動瀏覽器驗收步驟
-translations/{en,zh-tw}.yaml     每個選項的 HA UI 文字
+translations/{en,zh-Hant}.yaml   每個選項的 HA UI 文字
 .github/workflows/build.yml      amd64 + aarch64 CI，push/release 推到 ghcr，含共用雜湊驗證閘門
 ```
 
