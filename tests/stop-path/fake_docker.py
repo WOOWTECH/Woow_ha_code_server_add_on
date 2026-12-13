@@ -5,7 +5,10 @@ It answers the docker commands stop_path.py and the Store's UpgradeTestEnv use, 
   - the mock Supervisor: its probe, `python -c` (the probe's fetch), the listing scripts (run here, with this Python,
     on the directory mounted at /upgrade-data) and its request log (state/requests.log, written for the add-on);
   - this run's image: stops at the first reset check as 0.1.22 does (option on, or a receipt at the default path
-    or at WOOW_RESET_RECEIPT), else starts normally;
+    or at WOOW_RESET_RECEIPT), with the message for what the receipt holds (since 0.1.23), else starts normally. With
+    acknowledge_reset_receipt equal to the id inside a regular receipt in 0.1.21's format it keeps the receipt under
+    <receipt>.acknowledged-<id> (link, then unlink), logs the acknowledgement and starts normally; with the option set
+    and no receipt it logs the leftover-option warning and starts normally;
   - the released image (FAKE_OLD_IMAGE): 0.1.21's reset helper. Option off: removes a receipt. Option on and no
     receipt: deletes /data/pi-agent and /data/claude, writes its receipt (date -u +%Y-%m-%dT%H:%M:%SZ), and its
     options save is answered 404 as the Store's mock answers it. Then it starts normally.
@@ -24,6 +27,10 @@ receipt's times), new-starts (0.1.22 ignores the trigger and starts), new-stops-
 runs step 4 and stops at the second), old-keeps-receipt (0.1.21 leaves the receipt with the option off),
 old-keeps-seed (0.1.21's reset deletes nothing), old-save-accepted (the options save is answered 200),
 old-no-receipt (0.1.21's reset writes no receipt), old-ignores-stop (docker stop leaves 0.1.21 running).
+The acknowledgement (this run's image): new-ack-keeps-receipt (logs the acknowledgement but leaves the receipt at its
+name), new-ack-copies (writes a copy under the new name, a new inode, and removes the receipt), new-ack-no-log (keeps
+the receipt under its new name without logging it), new-ack-ignores-mismatch (acknowledges a receipt whose id is not
+the option's), new-follows-symlink (reads a receipt symlink's target and acknowledges the symlink).
 Per version (old- or new-): -other-image (docker inspect shows the container running another image),
 -data-elsewhere (docker inspect shows /data mounted from another directory), -no-settings-write (a normal start does
 not replace /data/vscode/User/settings.json), -no-history-touch (it does not touch /data/.zsh_history).
@@ -164,19 +171,57 @@ def stop_writes(data):
         os.utime(receipt, None)
 
 
+def first_check(receipt, name, ack):
+    """(the stop message or None, the id to acknowledge or None) of the first reset check with the option off, as the
+    helper decides it since 0.1.23; `receipt` is the path on this side, `name` the one the add-on sees."""
+    if not receipt.parent.is_dir():
+        return V.RECEIPT_MESSAGE.format(receipt=name), None
+    if not os.path.lexists(receipt):
+        return None, None
+    if receipt.is_symlink() and 'new-follows-symlink' not in MODE or not receipt.is_file():
+        return V.NOT_REGULAR_MESSAGE.format(receipt=name), None
+    content = receipt.read_text()
+    if not V.RECEIPT_021_FORMAT.fullmatch(content if content.endswith('\n') else content + '\n'):
+        return V.BAD_FORMAT_MESSAGE.format(receipt=name), None
+    rid = content.strip()
+    if not ack:
+        return V.RECEIPT_ID_MESSAGE.format(receipt=name, id=rid), None
+    if ack != rid and 'new-ack-ignores-mismatch' not in MODE:
+        return V.MISMATCH_MESSAGE.format(receipt=name, id=rid), None
+    if os.path.lexists(receipt.parent / f'{receipt.name}.acknowledged-{rid}'):
+        return V.EXISTS_MESSAGE.format(receipt=name, id=rid), None
+    return None, rid
+
+
+def acknowledge(receipt, rid):
+    """What the helper's acknowledgement does (unless a flag changes it): the receipt keeps its inode under the new name."""
+    kept = receipt.parent / f'{receipt.name}.acknowledged-{rid}'
+    if 'new-ack-keeps-receipt' in MODE:
+        return
+    if 'new-ack-copies' in MODE:
+        kept.write_bytes(receipt.read_bytes())
+    else:
+        os.link(receipt, kept, follow_symlinks=False)
+    receipt.unlink()
+
+
 def start_new(s, c):
-    """This run's image (0.1.22)."""
+    """This run's image (0.1.22 and later)."""
     data, root = pathlib.Path(c['data']), pathlib.Path(c['root'])
     options = json.loads((data / 'options.json').read_text())
     override = next((e.split('=', 1)[1] for e in c['env'] if e.startswith('WOOW_RESET_RECEIPT=')), None)
     log_requests(s, ['GET /addons/self/options/config 200', 'GET /addons/self/info 200'])
     receipt = data / (override or V.DEFAULT_RECEIPT)[len('/data/'):]
+    ack, rid, first = options.get(V.ACK_OPTION) or '', None, []
     if options.get('reset_pi_state') is True:
         trigger = V.OPTION_MESSAGE
-    elif os.path.lexists(receipt) or not receipt.parent.is_dir():
-        trigger = V.RECEIPT_MESSAGE.format(receipt=override or V.DEFAULT_RECEIPT)
     else:
-        trigger = None
+        trigger, rid = first_check(receipt, override or V.DEFAULT_RECEIPT, ack)
+        if rid:
+            acknowledge(receipt, rid)
+            first = [] if 'new-ack-no-log' in MODE else [bashio('INFO', V.ACK_INFO.format(id=rid))]
+        elif not trigger and ack:
+            first = [bashio('WARNING', V.ACK_UNUSED_LINE)]
     if trigger and 'new-starts' not in MODE:
         late = []
         if 'new-stops-late' in MODE:  # the first check passes, step 4 runs, the second check stops
@@ -186,7 +231,7 @@ def start_new(s, c):
         c.update(kind='exit', exit_code=1, finished_ns=c['started_ns'] + 500_000_000, lines=BASE + late + [trigger] + STOPPED)
     else:
         normal_start(root, 'new')
-        c.update(kind='up', lines=BASE + UP)
+        c.update(kind='up', lines=BASE + first + UP)
 
 
 def start_old(s, c):

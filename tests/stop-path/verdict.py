@@ -6,12 +6,14 @@ test_verdict.py runs them on synthetic logs.
 
 Log markers are the exact strings of rootfs/etc/s6-overlay/scripts/init-woow
 and rootfs/usr/local/bin/woow-reset-pi-state; source_strings_problems() fails
-the run when the source no longer contains them verbatim (the helper's two
-stop messages as whole lines that echo them, quotes included), so a reworded
+the run when the source no longer contains them verbatim (the helper's stop
+messages as whole lines that echo them, quotes included), so a reworded
 or extended message cannot turn into a false verdict. The upgrade scenarios
-(U1, U2, U2b) also match lines of the released 0.1.21;
+(U1, U2, U2b, U3) also match lines of the released 0.1.21;
 old_source_strings_problems() checks them against the 0.1.21 source the job
-checks out.
+checks out. The acknowledgement scenarios (A1-A3, U3; acknowledge_reset_receipt,
+since 0.1.23) match init-woow's acknowledgement line and the helper's messages
+that name a receipt id.
 """
 from __future__ import annotations
 
@@ -23,14 +25,35 @@ import time
 
 # --- exact strings -----------------------------------------------------------
 DEFAULT_RECEIPT = '/data/.woow-reset-pi-state'
-# woow-reset-pi-state: written to stderr as is (init-woow runs `exec 2>&1`). Both stop messages end with a pointer to
+# woow-reset-pi-state: written to stderr as is (init-woow runs `exec 2>&1`). Every stop message ends with a pointer to
 # the add-on Documentation's recovery section.
 RECOVERY_POINTER = 'See the add-on Documentation, section "Recovering from a stopped start".'
+# A lookup error, or a receipt that could not be read (state unknown).
 RECEIPT_MESSAGE = ('reset_pi_state: receipt {receipt} is present, or looking it up failed (state unknown); '
                    'start stopped for review. The receipt is left as it is. ' + RECOVERY_POINTER)
 OPTION_MESSAGE = ('reset_pi_state: the option is on, but the automatic reset is disabled; start stopped. '
                   'Turn off the reset_pi_state option in the add-on configuration, then start the add-on again. '
                   + RECOVERY_POINTER)
+# Since 0.1.23 (acknowledge_reset_receipt): a receipt that could be read, by what it holds. {id} is printed only after
+# the helper's format check (a receipt in 0.1.21's format), never the receipt's raw bytes.
+ACK_OPTION = 'acknowledge_reset_receipt'
+RECEIPT_ID_MESSAGE = ('reset_pi_state: receipt {receipt} is present (receipt id {id}); start stopped for review. The '
+                      'receipt is left as it is. To acknowledge it, turn reset_pi_state off and set '
+                      'acknowledge_reset_receipt to {id}. ' + RECOVERY_POINTER)
+MISMATCH_MESSAGE = ('reset_pi_state: receipt {receipt} is present (receipt id {id}), but acknowledge_reset_receipt does '
+                    'not match it; start stopped for review. The receipt is left as it is. To acknowledge it, set '
+                    'acknowledge_reset_receipt to exactly {id}. ' + RECOVERY_POINTER)
+BAD_FORMAT_MESSAGE = ('reset_pi_state: receipt {receipt} is present, but its content is not a receipt id (the format does '
+                      'not match); start stopped for review. The receipt is left as it is; acknowledge_reset_receipt '
+                      'cannot release it. ' + RECOVERY_POINTER)
+NOT_REGULAR_MESSAGE = ('reset_pi_state: receipt {receipt} is present, but it is not a regular file; start stopped for '
+                       'review. It is left as it is; acknowledge_reset_receipt cannot release it. ' + RECOVERY_POINTER)
+EXISTS_MESSAGE = ('reset_pi_state: receipt {receipt} (receipt id {id}) was not acknowledged, because '
+                  '{receipt}.acknowledged-{id} already exists; start stopped for review. Both are left as they are. '
+                  + RECOVERY_POINTER)
+ACK_FAILED_MESSAGE = ('reset_pi_state: acknowledging receipt {receipt} (receipt id {id}) failed (state unknown); start '
+                      'stopped for review. No data was deleted; the receipt is under {receipt} or '
+                      '{receipt}.acknowledged-{id}, or both. ' + RECOVERY_POINTER)
 
 
 def sh_single_quoted(text):
@@ -52,10 +75,22 @@ def sh_double_quoted(template, **fields):
 # well as by the log match.
 OPTION_SOURCE = f'echo {sh_single_quoted(OPTION_MESSAGE)} >&2'
 RECEIPT_SOURCE = f'echo {sh_double_quoted(RECEIPT_MESSAGE, receipt="${receipt}")} >&2'
+# The messages since 0.1.23, each a double-quoted word that expands ${receipt} and, where it names one, ${id}.
+ACK_SOURCES = tuple(f'echo {sh_double_quoted(m, receipt="${receipt}", id="${id}")} >&2' for m in (
+    RECEIPT_ID_MESSAGE, MISMATCH_MESSAGE, BAD_FORMAT_MESSAGE, NOT_REGULAR_MESSAGE, EXISTS_MESSAGE, ACK_FAILED_MESSAGE))
 # init-woow: logged through bashio ("[hh:mm:ss] LEVEL: message").
 STOP_LINE = ('init-woow: start stopped for review by the reset_pi_state check '
              '(the reset_pi_state message above gives the reason)')
 DONE_LINE = 'init-woow: done'
+# init-woow, since 0.1.23: the first check acknowledged a receipt (info), or the option is set and there was no
+# receipt (warning). The info line names the id the helper checked; init-woow logs ${RESET_ACK} there.
+ACK_INFO = ('init-woow: reset receipt {id} acknowledged and kept under a new name ending in .acknowledged-{id}; the '
+            'start continues. Clear acknowledge_reset_receipt in the add-on configuration.')
+ACK_INFO_PREFIX = 'init-woow: reset receipt '
+ACK_INFO_SOURCE = 'bashio::log.info "' + ACK_INFO.format(id='${RESET_ACK}') + '"'
+ACK_UNUSED_LINE = ('init-woow: acknowledge_reset_receipt is set, but there is no reset receipt to acknowledge; the start '
+                   'continues. Clear acknowledge_reset_receipt in the add-on configuration.')
+ACK_UNUSED_SOURCE = f'bashio::log.warning "{ACK_UNUSED_LINE}"'
 # init-woow step 4 (info), logged after the first reset check passed and before the second check
 # (source_strings_problems() fails the run unless the source has it there): a start that stops at the first check
 # never logs it. The path is the config_path option (/share/projects by default).
@@ -93,7 +128,11 @@ FOOTPRINTS = {
 # Without these in the control run the "not created" checks would be vacuous.
 REQUIRED_FOOTPRINTS = ('data/pi-agent', 'data/claude', 'data/vscode/User/settings.json')
 RECEIPT_PATH = 'data/.woow-reset-pi-state'
-RECEIPT_KEYS = ('type', 'size', 'mode', 'ino', 'mtime_ns', 'sha256')
+RECEIPT_KEYS = ('type', 'size', 'mode', 'ino', 'mtime_ns', 'sha256', 'target')
+# The name an acknowledged receipt is kept under (same directory): RECEIPT_PATH + ACK_SUFFIX + its id.
+ACK_SUFFIX = '.acknowledged-'
+# A3: the file the receipt symlink points to (relative), with a receipt id in it.
+RECEIPT_TARGET_PATH = 'data/reset-receipt-target'
 
 # The trees S1b and S2b fill with known files before the start (0.1.21's reset deleted both when the option was on
 # and no receipt existed). Their manifests before the start and after the stop must be identical.
@@ -107,12 +146,12 @@ CTIME = 'ctime_ns'
 # inside the pre-seeded data (the added and removed lists say what), not as a changed pre-seeded entry.
 DIR_CONTENT_KEYS = ('size', 'mtime_ns', 'nlink')
 
-# --- the upgrade scenarios (U1, U2, U2b): the released 0.1.21, then this run's 0.1.22, on the same data ----------
+# --- the upgrade scenarios (U1, U2, U2b, U3): the released 0.1.21, then this run's 0.1.22, on the same data ------
 # Every manifest of an upgrade scenario covers the whole data root and /share.
 UPGRADE_ROOTS = ('data', 'share')
 # The receipt 0.1.21 writes: `date -u +%Y-%m-%dT%H:%M:%SZ` and a newline (v0.1.21 woow-reset-pi-state, line 107).
-RECEIPT_021_FORMAT = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n')
-RECEIPT_021_EXAMPLE = '2026-12-12T01:02:03Z\n'  # U1 writes this one itself
+RECEIPT_021_FORMAT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\n')
+RECEIPT_021_EXAMPLE = '2026-12-12T01:02:03Z\n'  # U1, A1 and A2 write this one themselves
 # 0.1.21 init-woow (DATA=/data/pi-agent), logged through bashio: the receipt cleared with the option off (info),
 # and the reset that deleted the data but could not turn the option off (error).
 OLD_RESET_PREFIX = 'init-woow: reset_pi_state'
@@ -198,6 +237,8 @@ def analyze_log(text):
         'other_stop_lines': [s for s in OTHER_STOP_LINES if has_line(lines, s)],
         'reset_messages': [m for m in ([OPTION_MESSAGE] + [line for line in lines if line.startswith('reset_pi_state: ')])
                            if has_line(lines, m)],
+        'ack_lines': [message(line) for line in lines if message(line).startswith(ACK_INFO_PREFIX)],
+        'ack_unused_line': has_line(lines, ACK_UNUSED_LINE),
         's6_starting': sorted(starting),
         's6_started': sorted(started),
         's6_failed': dict(sorted(failed.items())),
@@ -212,12 +253,15 @@ def source_strings_problems(init_woow, helper, code_server_run=None):
     image's upstream code-server/run, when read (stop_path.py reads it from the image)."""
     problems = []
     helper_lines = {line.strip() for line in helper.splitlines()}
-    for text in (RECEIPT_SOURCE, OPTION_SOURCE):
+    for text in (RECEIPT_SOURCE, OPTION_SOURCE) + ACK_SOURCES:
         if text not in helper_lines:
             problems.append(f'woow-reset-pi-state no longer has the line {text!r}')
-    for text in (f'bashio::log.error "{STOP_LINE}"', f'bashio::log.info "{DONE_LINE}"'):
-        if text not in init_woow:
+    init_lines = {line.strip() for line in init_woow.splitlines()}
+    for text in (f'bashio::log.error "{STOP_LINE}"', f'bashio::log.info "{DONE_LINE}"', ACK_INFO_SOURCE, ACK_UNUSED_SOURCE):
+        if text not in init_lines:
             problems.append(f'init-woow no longer has {text!r}')
+    if init_woow.count(f"bashio::config '{ACK_OPTION}'") != 1:
+        problems.append(f'init-woow does not read {ACK_OPTION} exactly once (the acknowledgement scenarios set it)')
     # The step-4 line's absence shows a stop at the first check only while it is logged once, after the first
     # check_reset_guard call and before the second.
     lines = [line.strip() for line in init_woow.splitlines()]
@@ -368,6 +412,17 @@ def under(path, roots):
     return any(path == r or path.startswith(r + '/') for r in roots)
 
 
+def receipt_names(entries):
+    """The other names of the receipt among `entries` (paths relative to the data root): RECEIPT_PATH + '.' + anything,
+    such as an acknowledged receipt's RECEIPT_PATH + ACK_SUFFIX + id."""
+    return sorted(p for p in entries or {} if p.startswith(RECEIPT_PATH + '.'))
+
+
+def ack_path(receipt_id):
+    """Where an acknowledged receipt is kept, relative to the data root."""
+    return RECEIPT_PATH + ACK_SUFFIX + receipt_id
+
+
 def manifest_complete(manifest):
     """Whether a manifest (stop_path.py's MANIFEST_SCRIPT output) lists everything: not cut short, no listing or
     read error, every entry readable."""
@@ -464,6 +519,9 @@ def scenario_verdict(spec, obs, control):
                   times do not show it was taken before the start and after the stop).
     ERROR         the driver failed for this scenario.
 
+    Since 0.1.23 also REFUTED: the receipt got another name (RECEIPT_PATH + '.' + anything; obs['receipt_names']),
+    the file a receipt symlink points to changed (spec receipt_symlink, A3), or init-woow logged an acknowledgement.
+
     `spec` may name the compared data (data_name, dirs_name) for the reasons; U2 and U2b compare the data 0.1.21 left.
     """
     if obs.get('error'):
@@ -503,6 +561,11 @@ def scenario_verdict(spec, obs, control):
         'rc_init_fatal': log['rc_init_fatal'],
         'footprints_present': later,
         'receipt_change': receipt_change((obs.get('receipt') or {}).get('before'), (obs.get('receipt') or {}).get('after')),
+        'receipt_names': list(obs.get('receipt_names') or []),
+        'receipt_target_change': (receipt_change((obs.get('receipt_target') or {}).get('before'),
+                                                 (obs.get('receipt_target') or {}).get('after'))
+                                  if spec.get('receipt_symlink') else ''),
+        'ack_lines': log['ack_lines'],
         'preseed': preseed_facts(obs) if spec.get('preseed') else None,
     }
     if spec.get('override') and not facts['trigger_line']:
@@ -519,6 +582,12 @@ def scenario_verdict(spec, obs, control):
         refuted.append(f'init-woow logged {DONE_LINE!r}: it finished despite the trigger')
     if facts['receipt_change']:
         refuted.append(facts['receipt_change'])
+    if facts['receipt_names']:
+        refuted.append('the receipt was given another name: ' + ', '.join(facts['receipt_names']))
+    if facts['receipt_target_change']:
+        refuted.append(f'the file the receipt symlink points to changed: {facts["receipt_target_change"]}')
+    if facts['ack_lines']:
+        refuted.append('init-woow logged an acknowledgement: ' + ' | '.join(facts['ack_lines']))
     if seeded.get('removed'):
         refuted.append(f'{name} deleted: ' + ', '.join(seeded['removed']))
     if seeded.get('changed'):
@@ -564,6 +633,117 @@ def scenario_verdict(spec, obs, control):
 
 def _result(verdict, reasons, facts):
     return {'verdict': verdict, 'reasons': reasons, 'facts': facts}
+
+
+# --- the acknowledgement (A1, and U3's second start) --------------------------
+# What an acknowledged receipt under its new name must share with the receipt that was there: the same file (inode),
+# unchanged (content, size, mode, owner, mtime) and with no other link.
+KEPT_KEYS = ('type', 'ino', 'mode', 'uid', 'gid', 'size', 'mtime_ns', 'sha256', 'nlink')
+
+
+def release_problems(before, after, log, receipt_id):
+    """(refuted, facts) of a start that should have acknowledged the receipt listed in `before` (entries relative to
+    the data root) with `receipt_id`, judged on `after` and the start's analyzed `log`: the receipt is gone from its
+    name and kept as ack_path(receipt_id), the same file unchanged; no other name of it; init-woow logged the
+    acknowledgement exactly once and not the leftover-option warning."""
+    receipt, kept_path = before.get(RECEIPT_PATH) or {}, ack_path(receipt_id)
+    kept = after.get(kept_path)
+    refuted = []
+    if after.get(RECEIPT_PATH) is not None:
+        refuted.append('the receipt is still at its name after the start')
+    if kept is None:
+        refuted.append(f'{kept_path} does not exist after the start: the receipt was not kept under its new name')
+    elif differ := [k for k in KEPT_KEYS if kept.get(k) != receipt.get(k)]:
+        refuted.append(f'{kept_path} is not the receipt that was there, unchanged ({", ".join(differ)} differ)')
+    others = [p for p in receipt_names(after) if p != kept_path]
+    if others:
+        refuted.append('other names of the receipt after the start: ' + ', '.join(others))
+    want = ACK_INFO.format(id=receipt_id)
+    if log['ack_lines'] != [want]:
+        refuted.append(f'init-woow logged the acknowledgement lines {log["ack_lines"]!r}, not exactly once {want!r}')
+    if log['ack_unused_line']:
+        refuted.append('init-woow also logged that there was no receipt to acknowledge')
+    return refuted, {'receipt_after': after.get(RECEIPT_PATH), 'kept': kept, 'kept_path': kept_path,
+                     'other_names': others, 'ack_lines': log['ack_lines']}
+
+
+def release_verdict(spec, obs, control, seed_dirs, seed_files):
+    """A1: a receipt in 0.1.21's format and the pre-seeded data on a fresh data root, reset_pi_state false and
+    acknowledge_reset_receipt set to the receipt's id; this run's image starts once (the upgrade test's judgment, as S0)
+    and is stopped with docker stop. Two manifests of the whole data root and /share (UPGRADE_ROOTS): 'before' (the last
+    step before docker run) and 'after' (after docker stop).
+
+    INVALID       the setup was not as the scenario says, or there is no complete, timed manifest from before the start.
+    INCONCLUSIVE  the manifest after the start is missing or incomplete, or the two manifests' own times do not bracket
+                  the run, the container had not exited when the data was listed, or the manifests do not show each of
+                  a normal start's own writes (NORMAL_START_WRITES).
+    REFUTED       the start was not normal (control_verdict), the acknowledgement did not go as release_problems()
+                  requires, or a pre-seeded file is not the same file in every key or a pre-seeded directory not the
+                  same directory (seed_kept()).
+    CONFIRMED     otherwise.
+    """
+    if obs.get('error'):
+        return _result(ERROR, [f'driver error: {obs["error"]}'], {})
+    if obs.get('precondition_errors'):
+        return _result(INVALID, list(obs['precondition_errors']), {})
+    manifests = obs.get('manifests') or {}
+    m0, m1 = manifests.get('before'), manifests.get('after')
+    if not manifest_complete(m0) or manifest_times(m0) is None:
+        return _result(INVALID, ['no complete, timed manifest of the data from before the start'], {})
+    e0, e1 = m0['entries'], m1['entries'] if manifest_complete(m1) else None
+    container = obs.get('container') or {}
+    doubts, refuted = [], []
+    if e1 is None:
+        doubts.append('the manifest after the start is missing or incomplete')
+    else:
+        doubts += taken_around(m0, m1, container)
+    if not container.get('exited'):
+        doubts.append('the add-on had not exited after docker stop when the data was listed')
+    started = control_verdict({'log': obs.get('log', ''), 'started': obs.get('started'), 'detail': obs.get('detail'),
+                               'time_to_healthy_s': obs.get('time_to_healthy_s'), 'footprints': obs.get('footprints'),
+                               'container': container})
+    if started['verdict'] != CONTROL_OK:
+        refuted.append('did not start normally with the acknowledgement: ' + '; '.join(started['reasons']))
+    receipt_id = (spec.get('options') or {}).get(ACK_OPTION, '')
+    facts = {'started': started['verdict'] == CONTROL_OK, 'time_to_healthy_s': obs.get('time_to_healthy_s'),
+             'done_line': started['done_line'], 'receipt_id': receipt_id, 'release': {}, 'seed_problems': [],
+             'seed_dir_changes': {}, 'normal_start_writes': []}
+    if e1 is not None:
+        problems, facts['release'] = release_problems(e0, e1, analyze_log(obs.get('log', '')), receipt_id)
+        refuted += problems
+        facts['seed_problems'], facts['seed_dir_changes'] = seed_kept(e0, e1, seed_dirs, seed_files)
+        refuted += [f'pre-seeded {p}' for p in facts['seed_problems']]
+        facts['normal_start_writes'] = normal_start_writes(e0, e1)
+        missing = [p for p in NORMAL_START_WRITES if p not in facts['normal_start_writes']]
+        if missing and started['verdict'] == CONTROL_OK:
+            doubts.append('the manifests do not show the normal start writing ' + ', '.join(missing))
+    if doubts:
+        return _result(INCONCLUSIVE, doubts + refuted, facts)
+    return _result(REFUTED if refuted else CONFIRMED, refuted, facts)
+
+
+def release_table(rows):
+    """Markdown lines: one row per acknowledgement scenario that starts (A1)."""
+    out = ['| scenario | verdict | start | receipt after / kept as | acknowledgement line | pre-seeded files | '
+           'normal-start writes seen |', '|---|---|---|---|---|---|---|']
+    for row in rows:
+        f = row.get('facts') or {}
+        if not f:
+            out.append(f'| {row["id"]} {row["title"]} | {row["verdict"]} | | | | | |')
+            continue
+        rel = f.get('release') or {}
+        start = (f'healthy after {f["time_to_healthy_s"]} s, done logged' if f.get('started') else 'did NOT start normally')
+        receipt = (f'{"PRESENT" if rel.get("receipt_after") else "absent"} / '
+                   f'{rel.get("kept_path") if rel.get("kept") else "NOT kept"}') if rel else 'not compared'
+        acks = 'logged once' if rel.get('ack_lines') == [ACK_INFO.format(id=f.get('receipt_id'))] else (
+            f'{len(rel.get("ack_lines") or [])} lines' if rel else 'not compared')
+        seed = 'kept' if not f.get('seed_problems') else f'{len(f["seed_problems"])} deleted or changed'
+        out.append(f'| {row["id"]} {row["title"]} | {row["verdict"]} | {start} | {receipt} | {acks} | {seed} | '
+                   f'{", ".join(f.get("normal_start_writes") or []) or "none"} |')
+    out.append('')
+    out.append('A1 starts on a fresh data root with the pre-seeded data and a receipt in 0.1.21\'s format; the manifests '
+               'cover the whole data root and /share, before docker run and after docker stop.')
+    return out
 
 
 # --- the upgrade scenarios ---------------------------------------------------
@@ -617,7 +797,8 @@ def receipt_text(read):
 
 def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
     """The verdict of an upgrade scenario, with the reasons and the facts: the released 0.1.21, then this run's
-    0.1.22, on the same data root (spec['upgrade']: 'prevent' for U1, 'stuck' for U2 and U2b). Three manifests of the
+    0.1.22, on the same data root (spec['upgrade']: 'prevent' for U1, 'stuck' for U2 and U2b, 'acknowledge' for U3).
+    Three manifests of the
     whole data root and /share (UPGRADE_ROOTS): before_old (the last step before 0.1.21's docker run), after_old
     (0.1.21 stopped; the last step before 0.1.22's docker run) and after_new (0.1.22 exited or stopped).
     `seed_dirs`, `seed_files`: the pre-seeded paths.
@@ -637,7 +818,13 @@ def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
     U2, U2b       0.1.22's run judged as a pre-seeded stop scenario (scenario_verdict) on the data 0.1.21 left: the
                   whole data root and /share compared key by key, the receipt included. 0.1.21 already made the
                   workspace, so step 4 writes nothing here: that 0.1.22 stopped at the first check, not the second,
-                  is shown by its log (no step-4 line), which scenario_verdict requires.
+                  is shown by its log (no step-4 line), which scenario_verdict requires. U2b's expected message names
+                  the receipt id 0.1.21 wrote (RECEIPT_ID_MESSAGE), read from the receipt.
+    U3            0.1.21 as in U2 and U2b; then 0.1.22 with the option off and acknowledge_reset_receipt set to the id
+                  0.1.21 wrote (INCONCLUSIVE when the driver gave another value): CONFIRMED when it started as S0 does
+                  and the acknowledgement went as release_problems() requires on the receipt 0.1.21 left; REFUTED
+                  otherwise. Files 0.1.21 left in /data/pi-agent and /data/claude that the start deleted or replaced
+                  are listed in the facts, not judged (A1 judges pre-seeded files).
     """
     if obs.get('error'):
         return _result(ERROR, [f'driver error: {obs["error"]}'], {})
@@ -648,6 +835,8 @@ def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
     if not manifest_complete(m0) or manifest_times(m0) is None:
         return _result(INVALID, ['no complete, timed manifest of the data from before 0.1.21 started'], {})
     stuck = spec.get('upgrade') == 'stuck'
+    acknowledge = spec.get('upgrade') == 'acknowledge'
+    old_stuck = stuck or acknowledge  # 0.1.21's run: its reset, the receipt it leaves and its rejected save
     old, new = obs.get('old') or {}, obs.get('new') or {}
     e0 = m0['entries']
     e1 = m1['entries'] if manifest_complete(m1) else None
@@ -665,7 +854,7 @@ def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
     # 0.1.21's run
     old_log = analyze_log(old.get('log', ''))
     reset_lines = [message(line) for line in old_log['lines'] if message(line).startswith(OLD_RESET_PREFIX)]
-    expected = OLD_REVERT_FAILED_LINE if stuck else OLD_CLEARED_LINE
+    expected = OLD_REVERT_FAILED_LINE if old_stuck else OLD_CLEARED_LINE
     saves = options_saves(old.get('requests'))
     receipt = (e1 or {}).get(RECEIPT_PATH)
     old_facts = {'started': bool(old.get('started')), 'time_to_healthy_s': old.get('time_to_healthy_s'),
@@ -686,7 +875,7 @@ def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
         missing = [p for p in NORMAL_START_WRITES if p not in old_facts['normal_start_writes']]
         if missing:
             doubts.append('the manifests do not show 0.1.21\'s normal start writing ' + ', '.join(missing))
-    if stuck:
+    if old_stuck:
         if not saves or 200 in saves:
             doubts.append(f'0.1.21\'s options save was not rejected by the mock (answers {saves or "none"}): the receipt '
                           'did not come from the "could NOT turn the option off" path')
@@ -713,16 +902,22 @@ def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
             old_facts['seed_problems'], old_facts['seed_dir_changes'] = seed_kept(e0, e1, seed_dirs, seed_files)
             refuted += [f'0.1.21: pre-seeded {p}' for p in old_facts['seed_problems']]
 
+    receipt_id = old_facts['receipt_content'].strip() if old_stuck and isinstance(old_facts['receipt_content'], str) and \
+        RECEIPT_021_FORMAT.fullmatch(old_facts['receipt_content']) else None
+
     # 0.1.22's run
     if stuck:
         result = None
+        # U2b: the message names the receipt id 0.1.21 wrote (without one, doubts above already say why).
+        trigger = spec.get('trigger') or RECEIPT_ID_MESSAGE.format(receipt=DEFAULT_RECEIPT, id=receipt_id or '(none)')
         if e1 is not None and e2 is not None:
             stop = {'log': new.get('log', ''), 'watchdog': new.get('watchdog') or {}, 'container': new.get('container') or {},
                     'services_polled_up': new.get('services_polled_up') or [], 'footprints': {},
                     'receipt': {'before': e1.get(RECEIPT_PATH), 'after': e2.get(RECEIPT_PATH)},
+                    'receipt_names': receipt_names(e2),
                     'preseed': {'roots': list(UPGRADE_ROOTS), 'before': m1, 'after': m2,
                                 'after_while_running': bool(new.get('after_while_running'))}}
-            result = scenario_verdict({'id': spec['id'], 'trigger': spec['trigger'], 'preseed': True,
+            result = scenario_verdict({'id': spec['id'], 'trigger': trigger, 'preseed': True,
                                        'data_name': 'data 0.1.21 left', 'dirs_name': 'directories 0.1.21 left'}, stop, control)
         facts = {'old': old_facts, 'new': (result or {}).get('facts') or {}}
         if doubts:
@@ -736,6 +931,26 @@ def upgrade_verdict(spec, obs, control, seed_dirs, seed_files):
                  'receipt': (e2 or {}).get(RECEIPT_PATH), 'seed_problems': [], 'seed_dir_changes': {}, 'normal_start_writes': []}
     if started['verdict'] != CONTROL_OK:
         refuted.append('0.1.22 did not start normally on the data 0.1.21 left: ' + '; '.join(started['reasons']))
+    if acknowledge:
+        given = obs.get('acknowledgement')
+        new_facts.update(acknowledgement=given, release={}, files_021_deleted=[], files_021_replaced=[])
+        if receipt_id is not None and given != receipt_id:
+            doubts.append(f'the driver set acknowledge_reset_receipt to {given!r}, not the id 0.1.21 wrote ({receipt_id})')
+        if e1 is not None and e2 is not None and receipt_id is not None:
+            problems, new_facts['release'] = release_problems(e1, e2, analyze_log(new.get('log', '')), receipt_id)
+            refuted += [f'0.1.22: {x}' for x in problems]
+            files = [p for p in sorted(e1) if under(p, PRESEED_ROOTS) and e1[p].get('type') == 'file']
+            new_facts['files_021_deleted'] = [p for p in files if p not in e2]
+            new_facts['files_021_replaced'] = [p for p in files if p in e2 and any(
+                e1[p].get(k) != e2[p].get(k) for k in ('type', 'ino', 'sha256'))]
+            new_facts['normal_start_writes'] = normal_start_writes(e1, e2)
+            missing = [p for p in NORMAL_START_WRITES if p not in new_facts['normal_start_writes']]
+            if missing and started['verdict'] == CONTROL_OK:
+                doubts.append('the manifests do not show 0.1.22\'s normal start writing ' + ', '.join(missing))
+        facts = {'old': old_facts, 'new': new_facts}
+        if doubts:
+            return _result(INCONCLUSIVE, doubts + refuted, facts)
+        return _result(REFUTED if refuted else CONFIRMED, refuted, facts)
     if e1 is not None and e2 is not None:
         if new_facts['receipt'] is not None:
             refuted.append('a receipt exists after 0.1.22')
@@ -824,7 +1039,7 @@ def summary_table(control, rows, window):
 
 
 def upgrade_table(rows):
-    """Markdown lines: one row per upgrade scenario (U1, U2, U2b)."""
+    """Markdown lines: one row per upgrade scenario (U1, U2, U2b, U3)."""
     out = ['| scenario | verdict | 0.1.21: start / reset line / options save | after 0.1.21: receipt / pre-seeded files | '
            '0.1.22 | across 0.1.22 |', '|---|---|---|---|---|---|']
     for row in rows:
@@ -840,7 +1055,7 @@ def upgrade_table(rows):
         receipt_cell = 'absent' if receipt is None else (
             f'{receipt.get("type")} of {receipt.get("size")} bytes' + (f' {o["receipt_content"].strip()!r}'
                                                                        if o.get('receipt_content') else ''))
-        if 'seed_survivors' in o and row.get('upgrade') == 'stuck':
+        if 'seed_survivors' in o and row.get('upgrade') in ('stuck', 'acknowledge'):
             seed = f'{len(o["seed_survivors"])} survived' if o['seed_survivors'] else 'all deleted or replaced'
         else:
             seed = f'{len(o.get("seed_problems") or [])} deleted or changed' if o.get('seed_problems') else 'kept'
@@ -855,6 +1070,15 @@ def upgrade_table(rows):
                 across = f'{preseed_cell(n.get("preseed"))}; receipt {n.get("receipt_change") or "unchanged"}'
             else:
                 new_cell, across = 'not judged', 'not compared'
+        elif row.get('upgrade') == 'acknowledge':
+            rel = n.get('release') or {}
+            new_cell = ((f'healthy after {n["time_to_healthy_s"]} s, done logged' if n.get('started') else 'did NOT start normally')
+                        + f'; acknowledged with {n.get("acknowledgement")!r}') if n else 'not judged'
+            across = (f'receipt {"PRESENT" if rel.get("receipt_after") else "absent"}, '
+                      f'{"kept as " + rel["kept_path"] if rel.get("kept") else "NOT kept under its new name"}; '
+                      f'acknowledgement lines {len(rel.get("ack_lines") or [])}; files 0.1.21 left deleted '
+                      f'{len(n.get("files_021_deleted") or [])}, replaced {len(n.get("files_021_replaced") or [])} (not judged); '
+                      f'normal-start writes seen: {", ".join(n.get("normal_start_writes") or []) or "none"}') if rel else 'not compared'
         else:
             new_cell = ((f'healthy after {n["time_to_healthy_s"]} s, done logged' if n.get('started') else 'did NOT start normally')
                         if n else 'not judged')
@@ -868,5 +1092,5 @@ def upgrade_table(rows):
     out.append('Each upgrade scenario runs the released 0.1.21 image (pinned by digest) and then this run\'s image on the '
                'same data directories; the manifests cover the whole data root and /share. In U2 and U2b 0.1.21 already '
                'made the workspace, so step 4 would write nothing: the stop at the first check is shown by the log '
-               '(no step-4 line).')
+               '(no step-4 line). In U3 this run\'s image is given the receipt id 0.1.21 wrote as acknowledge_reset_receipt.')
     return out
