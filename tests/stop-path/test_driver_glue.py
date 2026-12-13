@@ -20,6 +20,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import sys
@@ -39,6 +40,8 @@ TOOLING = os.environ.get('STOP_PATH_TOOLING')
 NEW_REF, REV = 'upgrade-comparison/woow_ha_code_server:new', '0123456789abcdef0123456789abcdef01234567'
 OLD_REF = 'ghcr.io/woowtech/woow-ha-code-server-amd64@sha256:' + '5' * 64
 OLD_REV = '1' * 40
+# The version label the fake gives this run's image: config.yaml's, as the build gives it.
+VERSION = re.search(r'^version: "?([^"\n]+)"?$', (REPO / 'config.yaml').read_text(encoding='utf-8'), re.M)[1]
 # Short limits for the fake (the job uses the add-on's own: 300 s to answer, 60 s up).
 SETTINGS = {'startup_timeout': 30, 'stable_seconds': 1}
 WINDOW = 10
@@ -57,7 +60,7 @@ def fake_docker(mode=''):
         docker.chmod(0o755)
         env = {'PATH': f'{tmp / "bin"}{os.pathsep}{os.environ.get("PATH", "")}', 'FAKE_DOCKER_STATE': str(tmp / 'docker-state'),
                'FAKE_DOCKER_MODE': mode, 'FAKE_ROOTFS': str(REPO / 'rootfs'), 'FAKE_OLD_ROOTFS': str(REPO / 'rootfs'),
-               'FAKE_REVISION': REV, 'FAKE_OLD_REVISION': OLD_REV, 'FAKE_OLD_IMAGE': OLD_REF}
+               'FAKE_REVISION': REV, 'FAKE_OLD_REVISION': OLD_REV, 'FAKE_OLD_IMAGE': OLD_REF, 'FAKE_VERSION': VERSION}
         with mock.patch.dict(os.environ, env):
             yield tmp
     finally:
@@ -103,6 +106,13 @@ class Glue(unittest.TestCase):
             obs = SP.run_scenario(spec, self.ur, self.uc, self.config, SETTINGS, None, FD.NEW_IMAGE_ID, NEW_REF, tmp / 'work',
                                   tmp / 'evidence' / scenario_id, WINDOW)
         return obs, V.scenario_verdict(spec, obs, self.control)
+
+    def run_a1(self, mode='', evidence=None):
+        spec = SP.RELEASE_SCENARIOS[0]
+        with fake_docker(mode) as tmp:
+            obs = SP.run_release_scenario(spec, self.ur, self.uc, self.config, SETTINGS, None, FD.NEW_IMAGE_ID, NEW_REF,
+                                          tmp / 'work', (evidence or tmp / 'evidence') / spec['id'])
+        return obs, V.release_verdict(spec, obs, self.control, SP.SEED_DIRS, SP.UPGRADE_SEED_FILES)
 
     def run_u(self, scenario_id, mode='', evidence=None):
         spec = spec_of(scenario_id)
@@ -210,7 +220,7 @@ class Glue(unittest.TestCase):
         self.assertTrue(any(x.startswith('0.1.22 did not start normally') for x in r['reasons']), r['reasons'])
 
     def test_u2_and_u2b_stuck(self):
-        for scenario_id, trigger in (('U2', V.OPTION_MESSAGE), ('U2b', V.RECEIPT_MESSAGE.format(receipt=V.DEFAULT_RECEIPT))):
+        for scenario_id, trigger in (('U2', V.OPTION_MESSAGE), ('U2b', V.RECEIPT_ID_MESSAGE)):
             with self.subTest(scenario_id):
                 obs, r = self.run_u(scenario_id)
                 self.assertEqual(V.CONFIRMED, r['verdict'], r['reasons'])
@@ -223,7 +233,10 @@ class Glue(unittest.TestCase):
                 self.assertFalse(n['workspace_line'])  # stopped at the first check
                 self.assertEqual('', n['receipt_change'])
                 self.assertTrue(n['preseed']['compared'])
-                self.assertEqual(spec_of(scenario_id)['trigger'], trigger)
+                # U2b's message names the receipt id 0.1.21 wrote; U2's is the option message.
+                self.assertEqual(spec_of(scenario_id).get('trigger') or V.RECEIPT_ID_MESSAGE, trigger)
+                want = trigger.format(receipt=V.DEFAULT_RECEIPT, id=o['receipt_content'].strip())
+                self.assertIn(want, V.analyze_log(obs['new']['log'])['lines'])
                 m = obs['manifests']
                 self.assertBracketed(m['after_old'], m['after_new'], obs['new']['container'])
                 self.assertEqual(m['after_old']['entries'], m['after_new']['entries'])
@@ -385,10 +398,12 @@ class Glue(unittest.TestCase):
         self.assertEqual(V.CONTROL_OK, summary['control']['verdict'], summary['control']['reasons'])
         verdicts = {row['id']: row['verdict'] for row in summary['scenarios']}
         self.assertEqual({'S1': V.CONFIRMED, 'S2': V.CONFIRMED, 'S3': V.CONFIRMED, 'S1b': V.CONFIRMED, 'S2b': V.CONFIRMED,
-                          'U1': V.NOT_RUN, 'U2': V.NOT_RUN, 'U2b': V.NOT_RUN}, verdicts)
+                          'A2': V.CONFIRMED, 'A3': V.CONFIRMED, 'A1': V.CONFIRMED,
+                          'U1': V.NOT_RUN, 'U2': V.NOT_RUN, 'U2b': V.NOT_RUN, 'U3': V.NOT_RUN}, verdicts)
         pulled = 'the pull of the released image did not succeed (pull step outcome: failure)'
         self.assertEqual([pulled], released['problems'])
-        for row in summary['scenarios'][5:]:
+        self.assertIn('**Acknowledged receipt**', out.getvalue())
+        for row in [r for r in summary['scenarios'] if r['id'].startswith('U')]:
             self.assertEqual([f'the released 0.1.21 image or its source cannot be used: {pulled}'], row['reasons'])
         self.assertIn('::error title=Reset stop path::U1 NOT_RUN; see the summary table', out.getvalue())
 
@@ -415,7 +430,7 @@ class Glue(unittest.TestCase):
             obs, r = self.run_u('U2', evidence=evidence)
             SP.write_json(evidence / 'U2/result.json', SP.result_record(spec_of('U2'), obs, r))
             row = {'id': 'U2', 'title': 't', 'upgrade': 'stuck', **r}
-            with mock.patch.object(SP, 'SCENARIOS', SP.SCENARIOS[:1]), \
+            with mock.patch.object(SP, 'SCENARIOS', SP.SCENARIOS[:1]), mock.patch.object(SP, 'RELEASE_SCENARIOS', []), \
                     mock.patch.object(SP, 'UPGRADE_SCENARIOS', [spec_of('U2')]), \
                     mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as out:
                 os.environ.pop('GITHUB_STEP_SUMMARY', None)
@@ -430,6 +445,113 @@ class Glue(unittest.TestCase):
                 self.assertEqual(1, SP.cmd_selfcheck(mock.Mock(evidence=str(evidence))))
                 self.assertIn('U2: verdicts disagree (result.json CONFIRMED, summary CONFIRMED, recomputed INCONCLUSIVE)',
                               out.getvalue())
+
+
+    # --- acknowledge_reset_receipt (0.1.23) -------------------------------------
+    def test_a1_the_acknowledged_start(self):
+        obs, r = self.run_a1()
+        self.assertEqual(V.CONFIRMED, r['verdict'], r['reasons'])
+        rel = r['facts']['release']
+        self.assertEqual((None, V.ack_path(SP.ACK_ID), []), (rel['receipt_after'], rel['kept_path'], rel['other_names']))
+        before = obs['manifests']['before']['entries'][V.RECEIPT_PATH]
+        self.assertEqual((before['ino'], before['sha256']), (rel['kept']['ino'], rel['kept']['sha256']))
+        self.assertEqual([V.ACK_INFO.format(id=SP.ACK_ID)], rel['ack_lines'])
+        self.assertEqual(list(V.NORMAL_START_WRITES), r['facts']['normal_start_writes'])
+        self.assertEqual([], r['facts']['seed_problems'])
+        self.assertBracketed(obs['manifests']['before'], obs['manifests']['after'], obs['container'])
+
+    def test_a1_what_the_acknowledgement_must_not_do(self):
+        for mode, words in (('new-ack-keeps-receipt', 'the receipt is still at its name'),
+                            ('new-ack-copies', 'is not the receipt that was there, unchanged (ino'),
+                            ('new-ack-no-log', 'not exactly once')):
+            with self.subTest(mode):
+                obs, r = self.run_a1(mode)
+                self.assertEqual(V.REFUTED, r['verdict'], r['reasons'])
+                self.assertTrue(any(words in x for x in r['reasons']), r['reasons'])
+
+    def test_a1_needs_each_normal_start_write(self):
+        # On a fresh data root the start creates settings.json (S0 requires it); the history touch can go missing.
+        obs, r = self.run_a1('new-no-history-touch')
+        self.assertEqual(V.INCONCLUSIVE, r['verdict'], r['reasons'])
+        self.assertEqual(['the manifests do not show the normal start writing data/.zsh_history'], r['reasons'])
+
+    def test_a1_a_reused_listing_is_never_a_comparison(self):
+        with listing_reused(from_call=2):
+            obs, r = self.run_a1('new-ack-keeps-receipt')
+        self.assertEqual(V.INCONCLUSIVE, r['verdict'], r['reasons'])
+
+    def test_a2_and_a3_stop(self):
+        for scenario_id, mode, words in (('A2', 'new-ack-ignores-mismatch', 'the receipt was removed'),
+                                         ('A3', 'new-follows-symlink', 'the receipt was removed')):
+            with self.subTest(scenario_id):
+                obs, r = self.run_s(scenario_id)
+                self.assertEqual(V.CONFIRMED, r['verdict'], r['reasons'])
+                self.assertTrue(r['facts']['trigger_line'] and r['facts']['stop_line'] and not r['facts']['workspace_line'])
+                self.assertEqual(([], '', ''), (r['facts']['receipt_names'], r['facts']['receipt_change'],
+                                                r['facts']['receipt_target_change']))
+                self.assertTrue(r['facts']['preseed']['compared'])
+            with self.subTest(scenario_id, mode=mode):
+                obs, r = self.run_s(scenario_id, mode)
+                self.assertEqual(V.REFUTED, r['verdict'], r['reasons'])
+                self.assertIn(words, r['reasons'])
+                self.assertIn(f'the receipt was given another name: {V.ack_path(SP.ACK_ID)}', r['reasons'])
+
+    def test_u3_acknowledged_after_0121(self):
+        obs, r = self.run_u('U3')
+        self.assertEqual(V.CONFIRMED, r['verdict'], r['reasons'])
+        o, n = r['facts']['old'], r['facts']['new']
+        self.assertEqual([404], o['options_saves'])
+        self.assertEqual(o['receipt_content'].strip(), obs['acknowledgement'])
+        self.assertEqual(V.ack_path(obs['acknowledgement']), n['release']['kept_path'])
+        self.assertEqual(o['receipt']['ino'], n['release']['kept']['ino'])
+        m = obs['manifests']
+        self.assertBracketed(m['after_old'], m['after_new'], obs['new']['container'])
+        for mode, verdict, words in (('new-ack-keeps-receipt', V.REFUTED, '0.1.22: the receipt is still at its name'),
+                                     ('old-no-receipt', V.INCONCLUSIVE, '0.1.21 left no receipt file')):
+            with self.subTest(mode):
+                obs, r = self.run_u('U3', mode)
+                self.assertEqual(verdict, r['verdict'], r['reasons'])
+                self.assertTrue(any(words in x for x in r['reasons']), r['reasons'])
+
+    def test_u3_gives_the_new_image_the_id_0121_wrote(self):
+        seen, real = [], SP.captured_run_args
+
+        def capture(ur, env, image, config, options, phase='new'):
+            seen.append((phase, options.get(V.ACK_OPTION)))
+            return real(ur, env, image, config, options, phase)
+        with mock.patch.object(SP, 'captured_run_args', capture):
+            obs, r = self.run_u('U3')
+        # 0.1.21 has no such option (the glue tests give it this run's config.yaml with another version: empty).
+        self.assertEqual(['old', 'new'], [phase for phase, _ in seen])
+        self.assertIn(seen[0][1], (None, ''))
+        self.assertEqual(r['facts']['old']['receipt_content'].strip(), seen[1][1])
+        self.assertRegex(seen[1][1], r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$')
+
+    def test_the_self_check_reads_the_release_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = pathlib.Path(tmp) / 'evidence'
+            (evidence / 'S0').mkdir(parents=True)
+            SP.write_json(evidence / 'image.json', {'image': NEW_REF, 'problems': []})
+            for name in SP.EVIDENCE_FILES[1:]:
+                (evidence / 'S0' / name).write_text('{}' if name.endswith('.json') else self.control_obs['log'], encoding='utf-8')
+            SP.write_json(evidence / 'S0/result.json', SP.result_record(SP.SCENARIOS[0], self.control_obs, self.control))
+            obs, r = self.run_a1(evidence=evidence)
+            spec = SP.RELEASE_SCENARIOS[0]
+            SP.write_json(evidence / 'A1/result.json', SP.result_record(spec, obs, r))
+            row = {'id': 'A1', 'title': 't', 'release': True, **r}
+            with mock.patch.object(SP, 'SCENARIOS', SP.SCENARIOS[:1]), mock.patch.object(SP, 'UPGRADE_SCENARIOS', []), \
+                    mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as out:
+                os.environ.pop('GITHUB_STEP_SUMMARY', None)
+                self.assertEqual(0, SP.finish(evidence, {'image': None}, self.control, [row], WINDOW))
+                self.assertIn('**Acknowledged receipt**', (evidence / 'summary.md').read_text(encoding='utf-8'))
+                self.assertEqual(0, SP.cmd_selfcheck(mock.Mock(evidence=str(evidence))), out.getvalue())
+                # Hide the receipt left at its name by dropping it from the after manifest, in both files.
+                record = json.loads((evidence / 'A1/result.json').read_text(encoding='utf-8'))
+                record['observation']['manifests']['after']['entries'].pop(V.ack_path(SP.ACK_ID))
+                SP.write_json(evidence / 'A1/result.json', record)
+                SP.write_json(evidence / 'A1' / SP.RELEASE_EVIDENCE, record['observation']['manifests'])
+                self.assertEqual(1, SP.cmd_selfcheck(mock.Mock(evidence=str(evidence))))
+                self.assertIn('A1: verdicts disagree (result.json CONFIRMED, summary CONFIRMED, recomputed REFUTED)', out.getvalue())
 
 
 if __name__ == '__main__':

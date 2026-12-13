@@ -295,9 +295,13 @@ jobs:
   # and /data/claude are left exactly as they were. The upgrade scenarios then
   # run the released 0.1.21 image (pinned by digest) and this PR's image on the
   # same data: the update procedure (U1) and an install stuck on 0.1.21's
-  # receipt (U2, U2b). The log lines are matched against the reset helper and
-  # init-woow of the PR's merge commit, so a PR that changes their stop
-  # messages or checks updates tests/stop-path in the same PR.
+  # receipt (U2, U2b). Since 0.1.23 also acknowledge_reset_receipt: a receipt
+  # in 0.1.21's format acknowledged on pre-seeded data (A1), a mismatch (A2)
+  # and a receipt symlink (A3) on this PR's image, and the stuck install
+  # acknowledged with the id 0.1.21 wrote (U3). The log lines are matched
+  # against the reset helper and init-woow of the PR's merge commit, so a PR
+  # that changes their stop messages or checks updates tests/stop-path in the
+  # same PR.
   # Scenarios and verdicts: tests/stop-path/README.md.
   stop-path:
     name: Reset stop path (built amd64 image)
@@ -310,11 +314,11 @@ jobs:
     # image; Release (push to main only) does not wait for it.
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
-    # S0 (up to 6 min), five stop scenarios (up to 10 min each) and three
-    # upgrade scenarios (0.1.21 up to 6 min, then this PR's image up to 10 min
-    # each) fit with the setup and the 0.1.21 pull; the first run with all of
-    # them took 10 min.
-    timeout-minutes: 110
+    # S0 (up to 6 min), seven stop scenarios (up to 10 min each), A1 (up to
+    # 6 min) and four upgrade scenarios (0.1.21 up to 6 min, then this PR's
+    # image up to 10 min each) fit with the setup and the 0.1.21 pull; the
+    # first run with the nine scenarios before 0.1.23 took 10 min.
+    timeout-minutes: 160
     permissions:
       contents: read
       actions: read

@@ -64,6 +64,7 @@ options:
   direct_password: ""
   anthropic_api_key: ""
   reset_pi_state: false
+  acknowledge_reset_receipt: ""
   env_vars: []
 schema:
   log_level: list(trace|debug|info|notice|warning|error|fatal)?
@@ -78,6 +79,7 @@ schema:
   direct_password: password?
   anthropic_api_key: password?
   reset_pi_state: bool
+  acknowledge_reset_receipt: str?
   env_vars:
     - name: str
       value: str

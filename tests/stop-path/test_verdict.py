@@ -340,6 +340,44 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(V.REFUTED, r['verdict'])
         self.assertIn('dependents of init-woow started: init-user', r['reasons'])
 
+    def test_acknowledgement_stop_scenarios(self):
+        """A2 (mismatch) and A3 (a receipt symlink): stop scenarios that must also leave the receipt's name, the file a
+        symlink points to and the log free of an acknowledgement."""
+        a2, a3 = (next(x for x in SP.SCENARIOS if x['id'] == i) for i in ('A2', 'A3'))
+        link = {'type': 'symlink', 'size': 20, 'mode': '0o777', 'ino': 43, 'mtime_ns': 1, 'target': SP.SYMLINK_TARGET}
+        kept = V.ack_path(SP.ACK_ID)
+
+        def obs(spec, **over):
+            base = ({'receipt': {'before': dict(RECEIPT), 'after': dict(RECEIPT)}} if spec is a2 else
+                    {'receipt': {'before': dict(link), 'after': dict(link)}, 'receipt_target': {'before': dict(RECEIPT), 'after': dict(RECEIPT)}})
+            return stop_obs(spec, **{**base, **over})
+        for spec in (a2, a3):
+            with self.subTest(spec['id']):
+                r = self.verdict(spec, obs(spec))
+                self.assertEqual(V.CONFIRMED, r['verdict'], r['reasons'])
+                self.assertEqual(([], '', []), (r['facts']['receipt_names'], r['facts']['receipt_target_change'], r['facts']['ack_lines']))
+        samples = {  # name: (spec, observation, reason)
+            'A2 acknowledged anyway': (a2, obs(a2, receipt={'before': dict(RECEIPT), 'after': None}, receipt_names=[kept]),
+                                       f'the receipt was given another name: {kept}'),
+            'A2 a second name only': (a2, obs(a2, receipt_names=[kept]), f'the receipt was given another name: {kept}'),
+            'A2 acknowledgement logged': (a2, obs(a2, log=stop_log(a2['trigger'], ('INFO', V.ACK_INFO.format(id=SP.ACK_ID)))),
+                                          'init-woow logged an acknowledgement: ' + V.ACK_INFO.format(id=SP.ACK_ID)),
+            'A3 symlink replaced': (a3, obs(a3, receipt={'before': dict(link), 'after': {**link, 'target': 'elsewhere'}}),
+                                    'the receipt changed (target)'),
+            'A3 target followed and changed': (a3, obs(a3, receipt_target={'before': dict(RECEIPT), 'after': None}),
+                                               'the file the receipt symlink points to changed: the receipt was removed'),
+            'A3 symlink acknowledged': (a3, obs(a3, receipt={'before': dict(link), 'after': None}, receipt_names=[kept]),
+                                        f'the receipt was given another name: {kept}'),
+        }
+        for name, (spec, o, reason) in samples.items():
+            with self.subTest(name):
+                r = self.verdict(spec, o)
+                self.assertEqual(V.REFUTED, r['verdict'], r['reasons'])
+                self.assertIn(reason, r['reasons'])
+        # The message for this scenario, not another receipt message: the stop path was not observed as specified.
+        r = self.verdict(a2, obs(a2, log=stop_log(V.RECEIPT_ID_MESSAGE.format(receipt=V.DEFAULT_RECEIPT, id=SP.ACK_ID))))
+        self.assertEqual(V.PARTIAL, r['verdict'], r['reasons'])
+
     def test_preseeded_harness_verdicts(self):
         incomplete = {
             'no manifest after': None,
@@ -681,6 +719,11 @@ NORMAL_ENTRIES = {'data/vscode/User/settings.json': mentry('file', 300), 'data/.
 STUCK_RECEIPT = '2026-12-12T01:00:02Z\n'
 
 
+def trigger_of(spec):
+    """The stop message a stuck scenario expects: U2's option message, or U2b's, which names the id 0.1.21 wrote."""
+    return spec.get('trigger') or V.RECEIPT_ID_MESSAGE.format(receipt=V.DEFAULT_RECEIPT, id=STUCK_RECEIPT.strip())
+
+
 def container_at(phase, **over):
     return {'exited': True, 'exit_code': 0, 'started_at': U_TIMES[phase][0], 'finished_at': U_TIMES[phase][1], **over}
 
@@ -719,7 +762,7 @@ def u2_obs(spec):
                     'requests': ['GET /addons/self/info 200', 'POST /addons/self/options 404'], 'container': container_at('old'),
                     'receipt_read': {'path': V.RECEIPT_PATH, 'type': 'file', 'truncated': False, 'sha256': sha(STUCK_RECEIPT),
                                      'content_b64': base64.b64encode(STUCK_RECEIPT.encode()).decode()}},
-            'new': {'log': stop_log(spec['trigger']), 'watchdog': {'answered': False, 'first_answer_s': None, 'probes': 3},
+            'new': {'log': stop_log(trigger_of(spec)), 'watchdog': {'answered': False, 'first_answer_s': None, 'probes': 3},
                     'container': container_at('new', exit_code=1, window_s=186, exited_after_s=3.4),
                     'services_polled_up': ['nginx-direct'], 'requests': [], 'after_while_running': False}}
 
@@ -883,7 +926,7 @@ class Upgrade(unittest.TestCase):
         for spec in (U2, U2B):
             with self.subTest('stopped at the second check', spec=spec['id']):
                 o = u2_obs(spec)
-                o['new']['log'] = log(*BASE, ('INFO', STEP4), spec['trigger'], ('ERROR', V.STOP_LINE), V.RC_INIT_FATAL)
+                o['new']['log'] = log(*BASE, ('INFO', STEP4), trigger_of(spec), ('ERROR', V.STOP_LINE), V.RC_INIT_FATAL)
                 r = self.verdict(spec, o)
                 self.assertEqual(V.CONTRADICTED, r['verdict'], r['reasons'])
                 self.assertEqual([STEP4_REASON], r['reasons'])
@@ -910,6 +953,170 @@ class Upgrade(unittest.TestCase):
                       'check): yes / yes / yes / yes; exited 1 after 3.4 s | '
                       'unchanged (9 entries); receipt unchanged |', text)
         self.assertIn('| U2b t | NOT_RUN | | | | |', text)
+
+
+STUCK_ID = STUCK_RECEIPT.strip()
+U3 = next(s for s in SP.UPGRADE_SCENARIOS if s['id'] == 'U3')
+A1 = SP.RELEASE_SCENARIOS[0]
+ACK_RECEIPT = mentry('file', 7, size=21, mode='0o644', sha256=sha(V.RECEIPT_021_EXAMPLE))
+
+
+def started_log(receipt_id):
+    return log(*BASE, ('INFO', V.ACK_INFO.format(id=receipt_id))) + CONTROL_LOG
+
+
+def a1_obs():
+    """A1 as it should go: the receipt keeps its inode under the new name (only its ctime changes: one more link, then
+    one fewer), the pre-seeded files stay, and the normal start writes its own files."""
+    e0 = {**BASE_ENTRIES, **SEED_ENTRIES, V.RECEIPT_PATH: dict(ACK_RECEIPT)}
+    e1 = {**BASE_ENTRIES, **SEED_ENTRIES, **NORMAL_ENTRIES, 'data/pi-agent/home': mentry('dir', 200),
+          V.ack_path(SP.ACK_ID): {**ACK_RECEIPT, 'ctime_ns': 5}}
+    e1['data/pi-agent/sessions'] = mentry('dir', SEED_ENTRIES['data/pi-agent/sessions']['ino'], mode='0o755', uid=0, ctime_ns=9)
+    return {'precondition_errors': [], 'manifests': {'before': manifest_at(e0, U_TIMES['m1']), 'after': manifest_at(e1, U_TIMES['m2'])},
+            'log': started_log(SP.ACK_ID), 'started': True, 'detail': 'ok', 'time_to_healthy_s': 2.6,
+            'footprints': dict(ALL_FOOTPRINTS), 'container': container_at('new')}
+
+
+def u3_obs():
+    """U3 as it should go: 0.1.21 as in U2b, then this run's image acknowledges the id 0.1.21 wrote and starts."""
+    o = u2_obs(U2B)
+    e1 = o['manifests']['after_old']['entries']
+    e2 = {k: v for k, v in e1.items() if k != V.RECEIPT_PATH}
+    e2.update({V.ack_path(STUCK_ID): {**e1[V.RECEIPT_PATH], 'ctime_ns': 5},
+               'data/vscode/User/settings.json': mentry('file', 310, ctime_ns=11),
+               'data/.zsh_history': mentry('file', 301, size=0, mtime_ns=12, ctime_ns=12)})
+    o['manifests']['after_new'] = manifest_at(e2, U_TIMES['m2'])
+    o['acknowledgement'] = STUCK_ID
+    o['new'] = {'log': started_log(STUCK_ID), 'started': True, 'detail': 'ok', 'time_to_healthy_s': 2.6,
+                'footprints': dict(ALL_FOOTPRINTS), 'requests': ['GET /addons/self/info 200'], 'container': container_at('new')}
+    return o
+
+
+class Release(unittest.TestCase):
+    """release_verdict (A1) and upgrade_verdict's acknowledge path (U3) on synthetic observations."""
+
+    def verdict(self, obs):
+        return V.release_verdict(A1, obs, CONTROL, SP.SEED_DIRS, SP.UPGRADE_SEED_FILES)
+
+    def edit(self, obs, manifest, changes):
+        entries = obs['manifests'][manifest]['entries']
+        for path, e in changes.items():
+            entries.pop(path, None) if e is None else entries.__setitem__(path, e)
+        return obs
+
+    def test_a1_confirmed(self):
+        r = self.verdict(a1_obs())
+        self.assertEqual(V.CONFIRMED, r['verdict'], r['reasons'])
+        f = r['facts']
+        self.assertTrue(f['started'])
+        self.assertEqual((None, V.ack_path(SP.ACK_ID), []), (f['release']['receipt_after'], f['release']['kept_path'],
+                                                             f['release']['other_names']))
+        self.assertEqual(list(V.NORMAL_START_WRITES), f['normal_start_writes'])
+        self.assertEqual({'data/pi-agent/sessions': ['mode', 'uid', 'ctime_ns']}, f['seed_dir_changes'])
+
+    def test_a1_refuted(self):
+        kept, auth = V.ack_path(SP.ACK_ID), 'data/pi-agent/auth.json'
+        samples = {  # name: (edit of the observation, words in a reason)
+            'receipt left at its name': (lambda o: self.edit(o, 'after', {V.RECEIPT_PATH: dict(ACK_RECEIPT), kept: None}),
+                                         'the receipt is still at its name'),
+            'not kept (deleted)': (lambda o: self.edit(o, 'after', {kept: None}), 'was not kept under its new name'),
+            'kept as a copy': (lambda o: self.edit(o, 'after', {kept: {**ACK_RECEIPT, 'ino': 77}}), '(ino differ)'),
+            'kept but rewritten': (lambda o: self.edit(o, 'after', {kept: {**ACK_RECEIPT, 'mtime_ns': 9}}), '(mtime_ns differ)'),
+            'both names left': (lambda o: self.edit(o, 'after', {V.RECEIPT_PATH: {**ACK_RECEIPT, 'nlink': 2},
+                                                                 kept: {**ACK_RECEIPT, 'nlink': 2}}), '(nlink differ)'),
+            'another name': (lambda o: self.edit(o, 'after', {V.RECEIPT_PATH + '.old': dict(ACK_RECEIPT)}),
+                             'other names of the receipt after the start: data/.woow-reset-pi-state.old'),
+            'no acknowledgement line': (lambda o: o.update(log=CONTROL_LOG) or o, 'not exactly once'),
+            'acknowledged twice': (lambda o: o.update(log=started_log(SP.ACK_ID) + log(('INFO', V.ACK_INFO.format(id=SP.ACK_ID)))) or o,
+                                   'not exactly once'),
+            'leftover warning too': (lambda o: o.update(log=started_log(SP.ACK_ID) + log(('WARNING', V.ACK_UNUSED_LINE))) or o,
+                                     'no receipt to acknowledge'),
+            'did not start': (lambda o: o.update(started=False, detail='the container exited with code 1',
+                                                 log=stop_log(V.RECEIPT_ID_MESSAGE.format(receipt=V.DEFAULT_RECEIPT, id=SP.ACK_ID)),
+                                                 time_to_healthy_s=None) or o, 'did not start normally with the acknowledgement'),
+            'a pre-seeded file changed': (lambda o: self.edit(o, 'after', {auth: {**SEED_ENTRIES[auth], 'ctime_ns': 3}}),
+                                          f'pre-seeded {auth} changed (ctime_ns)'),
+            'a pre-seeded file deleted': (lambda o: self.edit(o, 'after', {auth: None}), f'pre-seeded {auth} deleted'),
+        }
+        for name, (change, words) in samples.items():
+            with self.subTest(name):
+                r = self.verdict(change(a1_obs()))
+                self.assertEqual(V.REFUTED, r['verdict'], r['reasons'])
+                self.assertTrue(any(words in x for x in r['reasons']), r['reasons'])
+                self.assertEqual(1, V.overall(CONTROL, [r])[0])
+
+    def test_a1_harness_verdicts(self):
+        inconclusive = {
+            'after incomplete': lambda o: o['manifests']['after'].update(errors=['data: cannot list (errno 5)']) or o,
+            'after taken before it finished': lambda o: o['manifests']['after'].update(taken_at=U_TIMES['new'][0]) or o,
+            'after reused from before': lambda o: o['manifests'].update(after=copy.deepcopy(o['manifests']['before'])) or o,
+            'still running': lambda o: o['container'].update(exited=False, finished_at=ZERO_TIME) or o,
+            'no normal-start writes': lambda o: self.edit(o, 'after', {p: None for p in V.NORMAL_START_WRITES}),
+        }
+        for name, change in inconclusive.items():
+            with self.subTest(name):
+                r = self.verdict(change(a1_obs()))
+                self.assertEqual(V.INCONCLUSIVE, r['verdict'], r['reasons'])
+                self.assertEqual(2, V.overall(CONTROL, [r])[0])
+        o = a1_obs(); o['precondition_errors'] = ['the receipt is not in place before the start']
+        self.assertEqual(V.INVALID, self.verdict(o)['verdict'])
+        o = a1_obs(); del o['manifests']['before']['taken_at']
+        self.assertEqual(V.INVALID, self.verdict(o)['verdict'])
+        self.assertEqual(V.ERROR, self.verdict({**a1_obs(), 'error': 'Harness: docker stop failed'})['verdict'])
+
+    def test_a1_table(self):
+        rows = [{'id': 'A1', 'title': 't', 'release': True, **self.verdict(a1_obs())},
+                {'id': 'A1', 'title': 'n', 'release': True, 'verdict': V.NOT_RUN, 'reasons': [], 'facts': {}}]
+        text = '\n'.join(V.release_table(rows))
+        self.assertIn(f'| A1 t | CONFIRMED | healthy after 2.6 s, done logged | absent / {V.ack_path(SP.ACK_ID)} | logged once | '
+                      'kept | data/vscode/User/settings.json, data/.zsh_history |', text)
+        self.assertIn('| A1 n | NOT_RUN | | | | | |', text)
+
+    def u3(self, obs):
+        return V.upgrade_verdict(U3, obs, CONTROL, SP.SEED_DIRS, SP.UPGRADE_SEED_FILES)
+
+    def test_u3_confirmed(self):
+        r = self.u3(u3_obs())
+        self.assertEqual(V.CONFIRMED, r['verdict'], r['reasons'])
+        o, n = r['facts']['old'], r['facts']['new']
+        self.assertEqual(([404], STUCK_RECEIPT, []), (o['options_saves'], o['receipt_content'], o['seed_survivors']))
+        self.assertEqual((STUCK_ID, V.ack_path(STUCK_ID)), (n['acknowledgement'], n['release']['kept_path']))
+        # Files 0.1.21 left that the start deleted or replaced are reported, not judged.
+        o = u3_obs(); self.edit(o, 'after_new', {'data/pi-agent/settings.json': None})
+        r = self.u3(o)
+        self.assertEqual(V.CONFIRMED, r['verdict'], r['reasons'])
+        self.assertEqual(['data/pi-agent/settings.json'], r['facts']['new']['files_021_deleted'])
+
+    def test_u3_refuted_and_inconclusive(self):
+        kept = V.ack_path(STUCK_ID)
+        samples = {  # name: (edit, verdict, words)
+            'receipt not acknowledged': (lambda o: self.edit(o, 'after_new', {kept: None, V.RECEIPT_PATH: o['manifests']['after_old'][
+                'entries'][V.RECEIPT_PATH]}), V.REFUTED, '0.1.22: the receipt is still at its name'),
+            'stopped instead': (lambda o: o['new'].update(log=stop_log(V.MISMATCH_MESSAGE.format(receipt=V.DEFAULT_RECEIPT, id=STUCK_ID)),
+                                                          started=False, detail='exited 1', time_to_healthy_s=None) or o,
+                                V.REFUTED, '0.1.22 did not start normally'),
+            'driver gave another id': (lambda o: o.update(acknowledgement='2026-12-12T09:09:09Z') or o, V.INCONCLUSIVE,
+                                       'not the id 0.1.21 wrote'),
+            '0.1.21 left no receipt': (lambda o: self.edit(o, 'after_old', {V.RECEIPT_PATH: None}), V.INCONCLUSIVE,
+                                       'left no receipt file'),
+            'options save accepted': (lambda o: o['old'].update(requests=['POST /addons/self/options 200']) or o, V.INCONCLUSIVE,
+                                      'was not rejected'),
+            'after_new reused': (lambda o: o['manifests'].update(after_new=copy.deepcopy(o['manifests']['after_old'])) or o,
+                                 V.INCONCLUSIVE, 'not after the container finished'),
+        }
+        for name, (change, verdict, words) in samples.items():
+            with self.subTest(name):
+                r = self.u3(change(u3_obs()))
+                self.assertEqual(verdict, r['verdict'], r['reasons'])
+                self.assertTrue(any(words in x for x in r['reasons']), r['reasons'])
+
+    def test_u3_table(self):
+        rows = [{'id': 'U3', 'title': 't', 'upgrade': 'acknowledge', **self.u3(u3_obs())}]
+        text = '\n'.join(V.upgrade_table(rows))
+        self.assertIn(f"| U3 t | CONFIRMED | healthy after 3.0 s / expected / 404 | file of 21 bytes '{STUCK_ID}' / all deleted or "
+                      f"replaced | healthy after 2.6 s, done logged; acknowledged with '{STUCK_ID}' | receipt absent, kept as "
+                      f"{V.ack_path(STUCK_ID)}; acknowledgement lines 1; files 0.1.21 left deleted 0, replaced 0 (not judged); "
+                      'normal-start writes seen: data/vscode/User/settings.json, data/.zsh_history |', text)
 
 
 class OldSource(unittest.TestCase):
@@ -1029,15 +1236,17 @@ class SourceStrings(unittest.TestCase):
 
     def test_the_stop_messages_must_be_whole_source_lines(self):
         init_woow, helper = self.read()
+        escaped = ' ' + V.RECOVERY_POINTER.replace('"', '\\"')
         for name, line, pointer in (('option', V.OPTION_SOURCE, ' ' + V.RECOVERY_POINTER),
-                                    ('receipt', V.RECEIPT_SOURCE, ' ' + V.RECOVERY_POINTER.replace('"', '\\"'))):
+                                    ('receipt', V.RECEIPT_SOURCE, escaped),
+                                    *((f'since 0.1.23 #{i}', text, escaped) for i, text in enumerate(V.ACK_SOURCES))):
             word = line[len('echo '):-len(' >&2')]
             variants = {'without the pointer': line.replace(pointer, '', 1),
                         'text appended': line.replace(word, word[:-1] + ' More.' + word[-1], 1),
                         'text prepended': line.replace(word, word[0] + 'Note: ' + word[1:], 1),
                         'printed to stdout': line[:-len(' >&2')],
                         'on a longer line': line + ' || true'}
-            if name == 'receipt':
+            if name != 'option':
                 variants['quotes not escaped'] = line.replace('\\"', '"')
             self.assertIn(line, helper)
             for variant, text in variants.items():
@@ -1047,24 +1256,56 @@ class SourceStrings(unittest.TestCase):
                     problems = V.source_strings_problems(init_woow, changed)
                     self.assertTrue(any('no longer has the line' in p for p in problems), problems)
 
+    def test_the_acknowledgement_lines_must_be_whole_source_lines(self):
+        init_woow, helper = self.read()
+        for line in (V.ACK_INFO_SOURCE, V.ACK_UNUSED_SOURCE):
+            self.assertIn(line, init_woow)
+            for variant, text in {'reworded': line.replace('the start continues', 'starting'),
+                                  'on a longer line': line + ' || true', 'level changed': line.replace('::log.', '::log.notice', 1)}.items():
+                with self.subTest(line[:40], variant=variant):
+                    problems = V.source_strings_problems(init_woow.replace(line, text, 1), helper)
+                    self.assertTrue(any('init-woow no longer has' in p for p in problems), problems)
+        twice = init_woow.replace("bashio::config 'acknowledge_reset_receipt' ''", "bashio::config 'acknowledge_reset_receipt' '' "
+                                  "&& bashio::config 'acknowledge_reset_receipt'", 1)
+        self.assertTrue(any('exactly once' in p for p in V.source_strings_problems(twice, helper)))
+
     @unittest.skipUnless(shutil.which('sh') and shutil.which('python3'), 'needs sh and python3')
     def test_the_helper_prints_the_pinned_messages(self):
         """This checkout's helper, run on a temporary receipt path: each stop prints exactly the pinned line on stderr.
-        (0.1.22's helper deletes nothing and never calls Supervisor.)"""
+        (The helper never calls Supervisor; since 0.1.23 its only write is the acknowledged rename, here on the
+        temporary receipt. The message after an I/O error during the acknowledgement is pinned by the synthetic tests
+        in experiments/reset-safety, which inject the error.)"""
         helper = REPO / 'rootfs/usr/local/bin/woow-reset-pi-state'
+        rid, other = '2026-12-12T01:02:03Z', '2026-12-12T01:02:04Z'
         with tempfile.TemporaryDirectory() as tmp:
             receipt = pathlib.Path(tmp, '.woow-reset-pi-state')
+            kept = pathlib.Path(tmp, f'.woow-reset-pi-state.acknowledged-{rid}')
             env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'WOOW_RESET_RECEIPT': str(receipt)}
 
-            def helper_run(arg):
-                r = subprocess.run(['sh', str(helper), arg], env=env, capture_output=True, text=True, timeout=60)
+            def helper_run(*args):
+                r = subprocess.run(['sh', str(helper), *args], env=env, capture_output=True, text=True, timeout=60)
                 return r.returncode, r.stdout, r.stderr
 
+            stop = lambda template, **f: (1, '', template.format(receipt=receipt, **f) + '\n')  # noqa: E731
             self.assertEqual((0, 'idle\n', ''), helper_run('false'))  # baseline: no receipt, no message
+            self.assertEqual((0, 'ack-unused\n', ''), helper_run('false', rid))
             receipt.write_text('x\n')
-            self.assertEqual((1, '', V.RECEIPT_MESSAGE.format(receipt=receipt) + '\n'), helper_run('false'))
+            self.assertEqual(stop(V.BAD_FORMAT_MESSAGE), helper_run('false'))
             self.assertEqual((1, '', V.OPTION_MESSAGE + '\n'), helper_run('true'))
             self.assertEqual('x\n', receipt.read_text())
+            receipt.write_text(rid + '\n')
+            self.assertEqual(stop(V.RECEIPT_ID_MESSAGE, id=rid), helper_run('false'))
+            self.assertEqual(stop(V.MISMATCH_MESSAGE, id=rid), helper_run('false', other))
+            kept.write_text('another file\n')
+            self.assertEqual(stop(V.EXISTS_MESSAGE, id=rid), helper_run('false', rid))
+            kept.unlink()
+            self.assertEqual((0, 'acknowledged\n', ''), helper_run('false', rid))
+            self.assertEqual((False, rid + '\n'), (os.path.lexists(receipt), kept.read_text()))
+            receipt.symlink_to(kept.name)
+            self.assertEqual(stop(V.NOT_REGULAR_MESSAGE), helper_run('false', rid))
+            receipt.unlink()
+            env['WOOW_RESET_RECEIPT'] = str(kept / 'receipt')  # its parent is a regular file: ENOTDIR
+            self.assertEqual((1, '', V.RECEIPT_MESSAGE.format(receipt=kept / 'receipt') + '\n'), helper_run('false', rid))
 
     def test_the_step_4_line_must_sit_between_the_first_two_checks(self):
         init_woow, helper = self.read()
@@ -1130,7 +1371,16 @@ class StoreSetup(unittest.TestCase):
                         self.assertIs(want, options['reset_pi_state'])
                         self.assertIs(want, info['options']['reset_pi_state'])
                         self.assertEqual(options, info['options'])
-                        self.assertEqual(bool(spec.get('receipt')), (data_dir / '.woow-reset-pi-state').is_file())
+                        receipt = data_dir / '.woow-reset-pi-state'
+                        if spec.get('receipt'):
+                            self.assertEqual(sp.receipt_content(spec), receipt.read_text(encoding='utf-8'))
+                            self.assertFalse(receipt.is_symlink())
+                        elif spec.get('receipt_symlink'):
+                            self.assertEqual(sp.SYMLINK_TARGET, os.readlink(receipt))
+                        else:
+                            self.assertFalse(os.path.lexists(receipt))
+                        ack = (spec.get('options') or {}).get(V.ACK_OPTION, '')
+                        self.assertEqual((ack, ack), (options[V.ACK_OPTION], info['options'][V.ACK_OPTION]))
                         # S1b, S2b: the seed is in place, and S0-S3 start on data roots without it.
                         self.assertEqual(bool(spec.get('preseed')), (data_dir / 'pi-agent/auth.json').is_file())
                         self.assertEqual(bool(spec.get('preseed')), (data_dir / 'claude/projects/notes.md').is_file())
