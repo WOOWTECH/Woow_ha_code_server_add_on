@@ -297,6 +297,80 @@ class ProbeFaults(Tree):
             self.assertEqual(self.probe(ID), (1, f'ack-failed {ID}\n'))
         self.assertEqual(self.receipt.read_text(), ID + '\n')
 
+    def test_old_name_that_is_another_file_is_never_unlinked(self):
+        # Something else is put at the receipt's old name right after link() (a writer outside the add-on): stop,
+        # unlink nothing; that other file stays, and the receipt is kept under its new name.
+        self.receipt.write_text(ID + '\n')
+        ino = self.receipt.stat().st_ino
+        real = os.link
+
+        def link(src, dst, **kw):
+            real(src, dst, **kw)
+            os.unlink(self.receipt)
+            self.receipt.write_text('another file\n')
+        with patch.object(os, 'link', side_effect=link):
+            self.assertEqual(self.probe(ID), (1, f'ack-failed {ID}\n'))
+        self.assertEqual(self.receipt.read_text(), 'another file\n')
+        self.assertNotEqual(self.receipt.stat().st_ino, ino)
+        self.assertEqual((self.kept.stat().st_ino, self.kept.read_text()), (ino, ID + '\n'))
+
+    def test_directory_replaced_after_link_unlinks_nothing(self):
+        # The receipt's directory is moved away and another one made at its path right after link(): stop, unlink
+        # nothing; the opened (moved) directory still holds the receipt under both names.
+        self.receipt.write_text(ID + '\n')
+        ino = self.receipt.stat().st_ino
+        moved = self.base / 'moved-data'
+        real = os.link
+
+        def link(src, dst, **kw):
+            real(src, dst, **kw)
+            os.rename(self.data, moved)
+            self.data.mkdir()
+        with patch.object(os, 'link', side_effect=link):
+            self.assertEqual(self.probe(ID), (1, f'ack-failed {ID}\n'))
+        old, new = moved / self.receipt.name, moved / self.kept.name
+        self.assertEqual((old.stat().st_ino, old.read_text()), (ino, ID + '\n'))
+        self.assertEqual((new.stat().st_ino, old.stat().st_nlink), (ino, 2))
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def reads(self, content, reported_size=None):
+        """The probe's result and the byte counts os.read returned while it checked a receipt holding `content`.
+
+        `reported_size` makes fstat of the opened receipt report that size: a receipt that grows after fstat."""
+        self.receipt.write_bytes(content)
+        ino = self.receipt.stat().st_ino
+        real_read, real_fstat = os.read, os.fstat
+        got = []
+
+        def read(fd, n):
+            self.assertLessEqual(n, 65)
+            data = real_read(fd, n)
+            got.append(len(data))
+            return data
+
+        def fstat(fd):
+            st = real_fstat(fd)
+            if reported_size is not None and stat.S_ISREG(st.st_mode) and st.st_ino == ino:
+                st = os.stat_result(tuple(st)[:6] + (reported_size,) + tuple(st)[7:])
+            return st
+        with patch.object(os, 'read', side_effect=read), patch.object(os, 'fstat', side_effect=fstat):
+            result = self.probe(ID)
+        return result, got
+
+    def test_reads_at_most_65_bytes_of_any_receipt(self):
+        # The 64-byte limit, seen through what is read: the format check alone rejects anything longer than 21 bytes.
+        big = b'0' * (1 << 20)
+        for content, reported in ((big, None), (big, 10), (b'0' * 65, None), (b'0' * 65, 10)):
+            with self.subTest(size=len(content), reported=reported):
+                result, got = self.reads(content, reported)
+                self.assertEqual(result, (1, 'bad-format\n'))
+                self.assertLessEqual(sum(got), 65)
+        # A receipt of exactly 64 bytes is within the limit: it is read in full, then fails the format check.
+        result, got = self.reads(b'0' * 64)
+        self.assertEqual((result, sum(got)), ((1, 'bad-format\n'), 64))
+        result, got = self.reads(f'{ID}\n'.encode())
+        self.assertEqual((result, sum(got)), ((0, f'acknowledged {ID}\n'), 21))
+
     def test_probe_words(self):
         self.assertEqual(self.probe(''), (0, 'idle\n'))
         self.assertEqual(self.probe(ID), (0, 'ack-unused\n'))
@@ -304,6 +378,55 @@ class ProbeFaults(Tree):
         self.assertEqual(self.probe(''), (1, f'present {ID}\n'))
         self.assertEqual(self.probe(OTHER_ID), (1, f'mismatch {ID}\n'))
         self.assertEqual(self.probe(ID), (0, f'acknowledged {ID}\n'))
+
+
+class ShellChecksOfTheProbe(Tree):
+    """The helper's shell checks the probe's output again: a fake python3, first on PATH, prints what a broken probe could."""
+
+    def setUp(self):
+        super().setUp()
+        fake = self.bin / 'python3'
+        fake.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" > "$FAKE_ARGS"\ncat > /dev/null\n'
+                        'printf \'%s\\n\' "$FAKE_OUT"\nexit "$FAKE_RC"\n')
+        fake.chmod(0o755)
+        self.env['FAKE_ARGS'] = str(self.base / 'args')
+        self.receipt.write_text(ID + '\n')
+
+    def fake(self, rc, out, ack=ID):
+        self.env.update(FAKE_RC=str(rc), FAKE_OUT=out)
+        before = snapshot(self.data)
+        result = self.helper('false', ack)
+        self.assertEqual((self.base / 'args').read_text(), f'-I -S - {self.receipt} {ack}\n', 'the fake probe must run')
+        self.assertEqual(snapshot(self.data), before)
+        self.assertFalse(any(ch in result[2] for ch in '\x1b\x07'), repr(result))
+        return result
+
+    def test_what_the_probe_may_say(self):
+        self.assertEqual(self.fake(0, f'acknowledged {ID}'), (0, 'acknowledged\n', ''))
+        self.assertEqual(self.fake(0, 'ack-unused'), (0, 'ack-unused\n', ''))
+        self.assertEqual(self.fake(0, 'idle', ack=''), (0, 'idle\n', ''))
+        self.assertEqual(self.fake(1, f'present {ID}'), (1, '', self.msg['present'] + '\n'))
+        self.assertEqual(self.fake(1, 'bad-format'), (1, '', self.msg['bad-format'] + '\n'))
+
+    def test_an_id_that_is_not_in_the_format_is_never_printed(self):
+        for out in ('present \x1b[31m', f'present {ID}\x1b[31m', f'mismatch \x1b]0;title\x07{ID}', f'present {ID} {ID}',
+                    f'present {ID}\nsecond line', f'mismatch {ID[:-1]}', f'exists {ID}x', f'ack-failed x{ID}',
+                    f'bad-format {ID}', f'not-regular {ID}'):
+            with self.subTest(out=out):
+                self.assertEqual(self.fake(1, out), (1, '', self.msg['unknown'] + '\n'))
+
+    def test_only_the_expected_exit_status_and_word_pass(self):
+        for rc, out, ack in ((0, f'present {ID}', ID), (0, f'idle {ID}', ''), (0, 'acknowledged', ID), (0, '', ID),
+                             (1, 'idle', ''), (1, 'ack-unused', ID), (1, f'acknowledged {ID}', ID), (2, f'present {ID}', ID),
+                             (1, '', ID), (1, 'exists', ID), (1, 'ack-failed', ID), (0, f'Acknowledged {ID}', ID)):
+            with self.subTest(rc=rc, out=out, ack=ack):
+                self.assertEqual(self.fake(rc, out, ack=ack), (1, '', self.msg['unknown'] + '\n'))
+
+    def test_acknowledged_must_name_the_acknowledgement(self):
+        # A probe that reports another id than the acknowledgement it was given stops the start.
+        for out, ack, shown in ((f'acknowledged {OTHER_ID}', ID, OTHER_ID), (f'acknowledged {ID}', '', ID)):
+            with self.subTest(out=out, ack=ack):
+                self.assertEqual(self.fake(0, out, ack=ack), (1, '', messages(self.receipt, shown)['ack-failed'] + '\n'))
 
 
 class InitWoow(unittest.TestCase):
