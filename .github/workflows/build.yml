@@ -418,7 +418,7 @@ jobs:
         # Public on GHCR: no credentials. The driver checks its labels, the
         # digest and its reset files against the released commit. A failed
         # pull does not skip the stop scenarios: the run step gets this step's
-        # outcome and gives U1, U2 and U2b NOT_RUN, which fails the job.
+        # outcome and gives U1, U2, U2b and U3 NOT_RUN, which fails the job.
         continue-on-error: true
         run: docker pull "${OLD_IMAGE}"
 

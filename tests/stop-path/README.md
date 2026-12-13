@@ -19,7 +19,7 @@ captured from `UpgradeTestEnv.start()`, not rewritten; only S3 adds one `-e`.
 | scenario | before the start | expected |
 |---|---|---|
 | S0 control | no receipt, `reset_pi_state: false` | starts as the upgrade test judges it (watchdog `/healthz`, then 60 s up); if not, the environment is broken and no other scenario runs |
-| S1 | `/data/.woow-reset-pi-state` present (66 bytes of text, not a receipt id) | the helper's message for a receipt whose content is not a receipt id and init-woow's stop line are logged, neither `init-woow: done` nor init-woow's step-4 line is (it stops at the first check); code-server never starts; the container exits |
+| S1 | `/data/.woow-reset-pi-state` present (65 bytes of text, not a receipt id; over the 64-byte limit, so the helper rejects it by its size without reading it) | the helper's message for a receipt whose content is not a receipt id and init-woow's stop line are logged, neither `init-woow: done` nor init-woow's step-4 line is (it stops at the first check); code-server never starts; the container exits |
 | S2 | `reset_pi_state: true` in `/data/options.json` and the mock | the same, with the helper's option message |
 | S3 | `/data/not-a-dir` is a regular file, `WOOW_RESET_RECEIPT=/data/not-a-dir/receipt` | the same, with the receipt message for that path (the lookup fails with ENOTDIR) |
 | S1b | as S1, plus pre-seeded `/data/pi-agent` and `/data/claude` | the same stop as S1, and the pre-seeded data is exactly as it was |
