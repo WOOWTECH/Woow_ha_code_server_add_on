@@ -56,11 +56,21 @@ configuration:
       for the terminal `claude`, the Claude Code chat-sidebar agent and the
       Claude Code extension.
   reset_pi_state:
-    name: Reset pi state (one-shot)
+    name: Reset pi state (unavailable)
     description: >-
-      Enable and restart the add-on to wipe /data/pi-agent (login, sessions,
-      skills, model config) and reseed it fresh. Auto-toggles OFF after
-      execution — you do NOT need to disable it manually.
+      Reset is disabled since 0.1.22. Leave this off: while it is on, or while
+      a receipt from an earlier reset exists, the add-on stops at startup for
+      review. Nothing is deleted automatically. A receipt left by 0.1.21 can be
+      released with "Acknowledge reset receipt".
+  acknowledge_reset_receipt:
+    name: Acknowledge reset receipt
+    description: >-
+      Leave empty unless every start stops because of a reset receipt left by
+      0.1.21. Then paste the receipt id that the stop line in the add-on log
+      shows (for example `2026-12-12T01:02:03Z`), exactly as shown, keep
+      "Reset pi state" off, save and start the add-on. The receipt is kept
+      under a new name; nothing is deleted. Clear this field after the add-on
+      has started.
   env_vars:
     name: Extra environment variables
     description: >-
