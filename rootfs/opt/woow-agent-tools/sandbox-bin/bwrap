@@ -21,7 +21,7 @@ esac
 case "${1-}" in
   ''|--help|--version) ;;
   *)
-    if ! probe=$(LC_ALL=C /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>&1 </dev/null); then
+    if ! probe=$(export LC_ALL=C; /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>&1 </dev/null); then
       case "$probe" in
         *'Permission denied'*)
           echo "woow-codex: Codex's sandbox cannot start: this container's security policy (for example AppArmor) denies mounts. See security/codex/README.md in this image's source repository (on Home Assistant: the add-on Documentation, section \"Codex sandbox\")." >&2
