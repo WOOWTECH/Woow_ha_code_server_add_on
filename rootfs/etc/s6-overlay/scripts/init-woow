@@ -62,9 +62,15 @@ if [[ -z "${GIT_CONFIG_SYSTEM+x}" || "${GIT_CONFIG_SYSTEM}" == "${git_layer}" ]]
         git_email="$(bashio::config 'git_user_email')"
     fi
     if [[ -n "${git_name}" || -n "${git_email}" ]]; then
-        (umask 077; /usr/bin/python3 -I -B /usr/local/bin/woow-git-defaults.py \
-            "${git_name}" "${git_email}" > "${git_layer}")
-        printf '%s' "${git_layer}" > "${git_env}"
+        # Options may predate validation or contain Unicode format characters
+        # unknown to the Supervisor. A bad optional identity must not stop the IDE.
+        if (umask 077; /usr/bin/python3 -I -B /usr/local/bin/woow-git-defaults.py \
+            "${git_name}" "${git_email}" > "${git_layer}"); then
+            printf '%s' "${git_layer}" > "${git_env}"
+        else
+            rm -f "${git_env}" "${git_layer}"
+            bashio::log.warning "Git author defaults unavailable, using existing Git settings"
+        fi
     elif [[ -e "${git_env}" ]]; then
         rm -f "${git_env}" "${git_layer}"
     fi

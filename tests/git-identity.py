@@ -8,7 +8,7 @@ BIN = ROOT / 'rootfs/usr/local/bin'
 
 
 def run(*cmd, env):
-    return subprocess.check_output(cmd, cwd=work, text=True, env=env).strip()
+    return subprocess.check_output(cmd, cwd=work, text=True, env=env, stderr=subprocess.PIPE).strip()
 
 
 def start(name='', email='', system=None):
@@ -19,6 +19,7 @@ def start(name='', email='', system=None):
     stub = r"""
 set -e
 bashio::log.info() { :; }
+bashio::log.warning() { echo warned > warning; }
 bashio::config.has_value() { [[ -n "${!1}" ]]; }
 bashio::config() {
     case "$1" in
@@ -98,6 +99,13 @@ with tempfile.TemporaryDirectory() as directory:
     assert start() == ''
     assert not Path(both['GIT_CONFIG_SYSTEM']).exists()
     check(base, 'Original', 'old@example.test')
+    # A malformed value surviving a restore must not halt startup or retain stale defaults.
+    for character in ('\u0085', '\u200B', '\u2028', '\u2029', '\u202E', '\U000E0001'):
+        assert start('Prior', 'prior@example.test')
+        assert start('A' + character + 'B') == ''
+        assert (work / 'warning').read_text().strip() == 'warned'
+        (work / 'warning').unlink()
+        assert not Path(both['GIT_CONFIG_SYSTEM']).exists()
     assert start('Ignored', 'ignored@example.test', str(mount)) == str(mount)
     assert mount.read_text() == original
     assert not list(home.iterdir())

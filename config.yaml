@@ -78,7 +78,7 @@ schema:
   timezone: str?
   pi_default_provider: str?
   pi_default_model: str?
-  git_user_name: 'match(^[^"\\;#<>\x00-\x1F\x7F]{0,100}$)?'
+  git_user_name: 'match(^[^"\\;#<>\x00-\x1F\x7F-\x9F\u00AD\u0600-\u0605\u061C\u06DD\u070F\u0890-\u0891\u08E2\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]{0,100}$)?'
   git_user_email: 'match(^(?=.{0,254}$)(?:[A-Za-z0-9.!$%&''*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)?$)?'
   direct_password: password?
   anthropic_api_key: password?
