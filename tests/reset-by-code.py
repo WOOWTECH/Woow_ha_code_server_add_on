@@ -212,6 +212,22 @@ class Codes(Case):
         self.assertNotIn('\nreset_code: forged', text)
         self.assertNotIn('\x1b', text)
 
+    def test_backups_of_the_agent_sync_are_not_pointed_out(self):
+        # agent-sync.mjs: write() keeps <file>.before-shared-agents, link() moves a folder to <name>.before-shared-agents-<ms>.
+        names = ['mcp.json.before-shared-agents', 'skills.before-shared-agents-1766390400123',
+                 'mcp.json.before-shared-agents-1766390400123']
+        odd = ['notes.before-shared-agents', 'mcp.json.before-shared-agents-x', 'mcp.json.before-shared-agents.bak']
+        for name in names + odd:
+            put(self.pi / name)
+        text = self.run_program('NEW')
+        for name in names + odd:
+            self.assertIn(f'{self.pi}/{name}', re.search(r'the reset would delete: ([^\n]*)', text)[1])
+        warning = re.search(r'WARNING: not created by this add-on itself, and deleted too: ([^\n]*)', text)[1]
+        for name in names:
+            self.assertNotIn(f'{self.pi}/{name},', warning + ',')
+        for name in odd:
+            self.assertIn(f'{self.pi}/{name}', warning)
+
     def test_t3_scope(self):
         before = listing(self.data)
         self.issue()
@@ -496,6 +512,82 @@ class Failures(Case):
                 self.assertEqual(self.receipts(), ['started', 'interrupted' if lasting else 'done'])
                 self.assertEqual('it is not known what was removed' in text, lasting)
                 self.assertTrue((self.pi / 'auth.json').exists())
+
+    def test_a_step_that_fails_after_started_does_not_say_nothing_was_reset(self):
+        # The data is moved, then a check of the disk fails (EIO): the receipt still says started.
+        def eio_after_moves(program):
+            real_lstat, real_rename, renames = os.lstat, os.rename, []
+
+            def rename(*a, **kw):
+                renames.append(1)
+                return real_rename(*a, **kw)
+
+            def lstat(*a, **kw):
+                if len(renames) >= 3:
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                return real_lstat(*a, **kw)
+            os.rename, os.lstat = rename, lstat
+        self.issue()
+        status, text, _ = self.child(CODE, prepare=eio_after_moves)
+        self.assertEqual(status, 0, text)
+        self.assertNotIn('Traceback', text)
+        self.assertEqual(self.receipts(), ['started'], text)
+        self.assertNotIn('Nothing was reset', text)
+        self.assertIn(f'WARNING: the reset with code {CODE} started and then stopped (EIO). What it removed is not known yet: '
+                      'the next start of the add-on settles it', text)
+        put(self.pi / 'auth.json', 'new login')
+        status, text, _ = self.child('')
+        self.assertEqual(status, 0, text)
+        self.assertEqual(self.receipts(), ['started', 'interrupted'], text)
+        self.assertIn('was cut off before it finished', text)
+        self.assertTrue((self.pi / 'auth.json').exists())
+        self.assertFalse((self.maint / 'trash').exists())
+
+    def test_a_step_that_fails_after_done_says_done(self):
+        def broken_delete(program):
+            def delete_trash(*code):
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            program.delete_trash = delete_trash
+        self.issue()
+        status, text, _ = self.child(CODE, prepare=broken_delete)
+        self.assertEqual(status, 0, text)
+        self.assert_reset()
+        self.assertEqual(self.receipts(), ['started', 'done'], text)
+        self.assertNotIn('Nothing was reset', text)
+        self.assertNotIn('not known', text)
+        self.assertIn(f'a step after the reset with code {CODE} failed (EIO); the reset is recorded as done', text)
+
+    def test_the_deletion_cannot_be_started(self):
+        # Popen fails (ENOMEM) after the reset: no second, contradicting result. Also on the way to the retry of the receipt.
+        def no_process(program):
+            def popen(*a, **kw):
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM))
+            program.subprocess = type('subprocess', (), {'Popen': staticmethod(popen), 'DEVNULL': None,
+                                                         'TimeoutExpired': subprocess.TimeoutExpired})
+        for full_once in (False, True):
+            with self.subTest(full_once=full_once):
+                self.fresh()
+                self.issue()
+                writes = []
+
+                def fail(name, args):
+                    if full_once and name == 'replace' and args[1].endswith('/receipts'):
+                        writes.append(1)
+                        return errno.ENOSPC if len(writes) == 2 else None
+                status, text, _ = self.child(CODE, fail=fail, prepare=no_process)
+                self.assertEqual(status, 0, text)
+                self.assertNotIn('Traceback', text)
+                self.assert_reset()
+                self.assertEqual(self.receipts(), ['started', 'done'], text)
+                self.assertIn(f'reset done with code {CODE}', text)
+                for wrong in ('not available', 'Nothing was reset', 'not known', 'step after'):
+                    self.assertNotIn(wrong, text)
+                self.assertIn('its deletion could not be started (ENOMEM) and is tried again at the next start', text)
+                self.assertTrue((self.maint / 'trash').exists())
+                status, text, _ = self.child('')
+                self.assertEqual((status, text), (0, ''))
+                self.assertFalse((self.maint / 'trash').exists())
+                self.assertEqual(self.receipts(), ['started', 'done'])
 
     def test_t9_links_are_not_followed(self):
         outside = self.base / 'outside'

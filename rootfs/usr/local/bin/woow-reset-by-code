@@ -55,7 +55,12 @@ KEEP = {'home', 'ide-user', 'extensions', 'omnigent', '.woow-maintenance', 'lost
 LOGINS = ('auth.json', 'claude', 'codex', 'connectors', 'mcp.json', 'models.json', 'shared')
 # Written by this add-on, Pi, Claude Code or Codex themselves; anything else is pointed out before a reset.
 KNOWN = {*LOGINS, 'settings.json', 'models-store.json', 'sessions', 'skills', 'npm-global', '.woow-pi-store',
-         'bin', 'git', 'npm', 'mcp-cache.json', 'trust.json'}
+         'bin', 'git', 'npm', 'mcp-cache.json', 'trust.json', 'mcp.json.before-shared-agents'}
+# woow-agent-sync (agent-sync.mjs) keeps a file it rewrites as <name>.before-shared-agents and moves a folder it
+# replaces with a link to <name>.before-shared-agents-<milliseconds since 1970>.
+SYNC_BACKUP = re.compile(r'(.+)\.before-shared-agents(?:-[0-9]+)?')
+# {code: its last receipt} of a reset started by this process; main() says what is known when a step fails.
+STEP = {}
 KEPT = (f'the workspace, /data/vscode (IDE settings and extensions), /data/.ssh, /data/git, and in {PI}: '
         'home/ (except home/.pi), extensions/, ide-user/, omnigent/')
 
@@ -80,6 +85,11 @@ def listed(names, limit=40):
     names = [shown(n) for n in names]
     more = f' and {len(names) - limit} more' if len(names) > limit else ''
     return (', '.join(names[:limit]) or 'nothing') + more
+
+
+def known(name):
+    backup = SYNC_BACKUP.fullmatch(name)
+    return name in KNOWN or bool(backup and backup[1] in KNOWN)
 
 
 def kind(path):
@@ -283,7 +293,7 @@ def offer(config_path):
     log('to reset, put this code in the option reset_code in place of NEW, save, and restart the add-on. Once it is '
         'saved, ANY restart runs the reset, also one after a backup or an update. Changed your mind? Clear the option.')
     log(f'the reset would delete: {listed(p for p, _ in plan)}. It keeps {KEPT}.')
-    extra = [p for p, place in plan if place.startswith('pi-agent/') and os.path.basename(p) not in KNOWN]
+    extra = [p for p, place in plan if place.startswith('pi-agent/') and not known(os.path.basename(p))]
     if extra:
         log(f'WARNING: not created by this add-on itself, and deleted too: {listed(extra)}')
     warn_worktrees()
@@ -306,6 +316,7 @@ def reset(code, config_path):
             f'code, a restart before {code.until} tries again; clear the option if you do not want that.')
         return
     # From here on the code is used, whatever happens.
+    STEP[code.text] = 'started'
     log(f'reset with code {code.text} started')
     try:
         os.unlink(CODE_FILE)
@@ -356,6 +367,8 @@ exists the deletion is not finished; every start of the add-on goes on with it.
     for last in (False, True):
         try:
             add_receipt(code, issued, status)
+            if code in STEP:
+                STEP[code] = status
             break
         except (OSError, Refuse) as e:
             if last:
@@ -399,8 +412,13 @@ def delete_trash(*code):
     """Delete the trash in a process of its own, so that a large one does not hold up the start."""
     if not kind(TRASH):
         return
-    process = subprocess.Popen([os.path.abspath(__file__), 'purge', *code], start_new_session=True,
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        process = subprocess.Popen([os.path.abspath(__file__), 'purge', *code], start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:  # e.g. ENOMEM: not a reason to report anything else as failed
+        log(f'removed data is still in {TRASH}; its deletion could not be started ({why(e)}) and is tried again at '
+            'the next start')
+        return
     try:
         process.wait(PURGE_WAIT)
     except subprocess.TimeoutExpired:
@@ -466,7 +484,16 @@ def main(args):
         try:
             start(*args[1:])
         except (OSError, Refuse) as e:
-            log(f'not available: {why(e)}. Nothing was reset by this step, and the add-on starts as usual.')
+            if not STEP:
+                log(f'not available: {why(e)}. Nothing was reset by this step, and the add-on starts as usual.')
+            for code, status in STEP.items():
+                if status == 'started':
+                    log(f'WARNING: the reset with code {code} started and then stopped ({why(e)}). What it removed is '
+                        f'not known yet: the next start of the add-on settles it and records the result in {RECEIPTS}. '
+                        'It is not repeated, and the add-on starts as usual.')
+                else:
+                    log(f'a step after the reset with code {code} failed ({why(e)}); the reset is recorded as {status} '
+                        f'in {RECEIPTS}. The add-on starts as usual.')
     elif args[:1] == ['purge'] and len(args) <= 2:
         try:
             purge(*args[1:])
