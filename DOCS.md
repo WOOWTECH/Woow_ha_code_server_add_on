@@ -24,7 +24,7 @@ pi's state (login, sessions, skills, model config) is **private to this add-on**
 
 | Option | Type | Default | Notes |
 |---|---|---|---|
-| `log_level` | `trace`\|`debug`\|`info`\|`notice`\|`warning`\|`error`\|`fatal` | `info` | How much the add-on's startup scripts **and code-server itself** log. code-server gets `--log`: `trace`, `debug`, `info` and `error` as named, `notice` → `info`, `warning` → `warn`, `fatal` → `error`. Until 0.1.21 only the startup scripts followed it. Since 0.1.26 the startup scripts never log more than `info`, because their `trace` and `debug` lines contained passwords. **`debug` and `trace` still expose secrets through code-server itself**, see "Log level and secrets". |
+| `log_level` | `trace`\|`debug`\|`info`\|`notice`\|`warning`\|`error`\|`fatal` | `info` | How much the add-on's startup scripts **and code-server itself** log. code-server gets `--log`: `trace`, `debug`, `info` and `error` as named, `notice` → `info`, `warning` → `warn`, `fatal` → `error`. Until 0.1.21 only the startup scripts followed it. Since 0.1.26 the startup scripts and code-server's terminal process never log more than `info`, because their `trace` and `debug` lines contained passwords and terminal content. See "Log level and secrets". |
 | `config_path` | string | `/share/projects` | The folder code-server opens on startup. Must exist under one of the mapped shares. |
 | `packages` | list of string | `[]` | Inherited from upstream. Escape hatch, unused by this add-on's own wiring. Runs as root after this add-on's own startup steps (reset checks, pi-state seeding) have finished, and sees the environment they publish, including `PI_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DISABLE_AUTOUPDATER`, the `env_vars` entries, and `ANTHROPIC_API_KEY` when `anthropic_api_key` is set (code-server's terminals already get the same values). Earlier versions could run it before or during those steps, so a command that prepared something for them no longer runs first. When the reset checks stop the start it does not run at all: upstream's `init-user`, which runs it, waits for this add-on's startup script and was not started when that script stopped (seen on a built image; see `/data/.woow-reset-pi-state` below). |
 | `init_commands` | list of string | `[]` | Inherited from upstream. Escape hatch, unused by this add-on's own wiring. Runs as root after this add-on's own startup steps (reset checks, pi-state seeding) have finished, and sees the environment they publish, including `PI_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DISABLE_AUTOUPDATER`, the `env_vars` entries, and `ANTHROPIC_API_KEY` when `anthropic_api_key` is set (code-server's terminals already get the same values). Earlier versions could run it before or during those steps, so a command that prepared something for them no longer runs first. When the reset checks stop the start it does not run at all: upstream's `init-user`, which runs it, waits for this add-on's startup script and was not started when that script stopped (seen on a built image; see `/data/.woow-reset-pi-state` below). |
@@ -49,9 +49,20 @@ Since 0.1.26 `timezone` sets the time zone (`TZ`) of code-server, its terminals 
 
 ### Log level and secrets
 
-- **Startup scripts.** Until 0.1.25, `log_level: trace` wrote all of the add-on's options to the add-on log, including `direct_password`, `anthropic_api_key` and the `env_vars` values. `debug` and `trace` also wrote the passwords of the MySQL (MariaDB) and MQTT (Mosquitto) services when those are available. Since 0.1.26 the startup scripts never log more than `info`, at any `log_level`.
-- **code-server.** At `debug` and `trace`, code-server itself writes its environment whenever a terminal opens. That includes `anthropic_api_key`, the `env_vars` values and the add-on's Supervisor token. It goes to the add-on log and to files in `/data/vscode/logs`. This is code-server's own behaviour and 0.1.26 does not change it. Use these two levels only while troubleshooting, and do not share such a log.
-- **If you have used `trace` or `debug`:** change any direct access password, Anthropic API key and secret in `env_vars` that was set at the time, and the MySQL and MQTT passwords if you use those services. Updating does not remove old lines from the Home Assistant host's log. Set `log_level` back to `info`; you can delete the folders in `/data/vscode/logs`.
+Since 0.1.26 the add-on keeps secrets out of the lines below at every `log_level`:
+
+- **Startup scripts.** Until 0.1.25, `trace` wrote all of the add-on's options to the add-on log, including `direct_password`, `anthropic_api_key` and the `env_vars` values. `debug` and `trace` also wrote the passwords of the MySQL (MariaDB) and MQTT (Mosquitto) services when those are available. The startup scripts now log `info` at most.
+- **code-server's environment.** From 0.1.21 to 0.1.25, `debug` and `trace` wrote code-server's environment whenever a terminal opened, and `trace` also when the IDE started: `anthropic_api_key`, the `env_vars` values and the add-on's Supervisor token. It went to the add-on log and to files in `/data/vscode/logs`. Now only the names of the variables are written.
+- **Terminal content.** From 0.1.21 to 0.1.25, `trace` wrote everything typed and shown in the IDE's terminals to `/data/vscode/logs`, and `debug` wrote the command lines. The terminal process now logs `info` at most.
+
+`debug` and `trace` are still very detailed: they contain, for example, file paths, extension names and what extensions log themselves. Use them while troubleshooting, and read such a log before you share it. Programs you start, and `packages` or `init_commands`, can still print secrets of their own.
+
+**If you have used `trace` or `debug` before 0.1.26:**
+
+1. Set `log_level` back to `info` and restart the add-on.
+2. Change the direct access password, the Anthropic API key and the secrets in `env_vars` that were set at the time, the MySQL and MQTT passwords if you use those services, and any secret you typed or displayed in a terminal. The Supervisor token needs no action: the Supervisor issues a new one at every start of the add-on.
+3. Delete the older folders in `/data/vscode/logs`, for example in a terminal with `ls /data/vscode/logs` and `rm -r /data/vscode/logs/<folder>`. The newest folder belongs to the running IDE.
+4. Updating does not remove old lines from the Home Assistant host's log. Backups of the add-on leave out `/data/vscode/logs`.
 
 ### Git author defaults
 

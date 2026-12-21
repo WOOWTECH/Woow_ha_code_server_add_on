@@ -4,9 +4,10 @@ configuration:
     description: >-
       How much the startup scripts and code-server log. The startup scripts
       never log more than `info`; `warning` silences chatty info messages.
-      `debug` and `trace` are for troubleshooting code-server: it then writes
-      its environment to the log whenever a terminal opens, including the
-      Anthropic API key and the `env_vars` values. Do not share such a log.
+      `debug` and `trace` are for troubleshooting code-server; read such a log
+      before you share it. Until 0.1.25 these two levels wrote passwords, keys,
+      the Supervisor token and terminal content to the logs; if you used them,
+      see "Log level and secrets" in the Documentation.
   config_path:
     name: Workspace directory
     description: >-

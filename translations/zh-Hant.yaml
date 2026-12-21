@@ -3,9 +3,10 @@ configuration:
     name: 日誌等級
     description: >-
       控制開機腳本與 code-server 輸出的詳細程度。開機腳本最多只記到 `info`；
-      想安靜一點用 `warning`。`debug` 和 `trace` 是排查 code-server 用的：
-      這時每次開終端機，code-server 都會把環境變數寫進日誌，包括 Anthropic
-      API key 和 `env_vars` 的值。這種日誌請不要外傳。
+      想安靜一點用 `warning`。`debug` 和 `trace` 是排查 code-server 用的，
+      這種日誌外傳前請先看過內容。0.1.25 以前，這兩個等級會把密碼、金鑰、
+      Supervisor token 和終端機內容寫進日誌；用過的人請看說明文件的
+      「Log level and secrets」。
   config_path:
     name: 工作目錄
     description: >-

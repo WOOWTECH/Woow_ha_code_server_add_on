@@ -57,8 +57,9 @@ RUN set -euo pipefail; \
 # passwords. bashio::log.log is the one function every level goes through, so
 # stop it there: no script prints above INFO, whatever log_level or an env_vars
 # LOG_LEVEL entry says. log_level keeps all its values and code-server still
-# gets its own level (--log, above). Fail the build if upstream changes the
-# line, and check the result with a made-up value.
+# gets its own level (--log, above); code-server's own lines are patched below,
+# after Node. Fail the build if upstream changes the line, and check the result
+# with a made-up value.
 RUN set -euo pipefail; \
     lib=/usr/lib/bashio; \
     old='    if [[ "${level}" -gt "${__BASHIO_LOG_LEVEL}" ]]; then'; \
@@ -203,7 +204,8 @@ ARG CODEX_ACP_VERSION=2.12.1
 # path-utils.js" count; pi 1.x has a single path-utils.js and one bundle chunk
 # (checked on 1.7.0 for contract 1.4: both hunks still apply).
 #
-# patches/ is byte-identical with Woow_podman_code_server_package, and since
+# patches/ is byte-identical with Woow_podman_code_server_package (except
+# patch-code-server-log-secrets.mjs, which only this add-on has), and since
 # contract 1.4 so is the search root: both install pi into /opt/woow-pi.
 #
 # f1-verify.mjs ships alongside it, and tests/smoke-pi-integration.sh runs it
@@ -239,6 +241,17 @@ RUN set -euo pipefail; \
 # on all three deployments.
 ENV NPM_CONFIG_PREFIX=/opt/npm-global
 RUN mkdir -p /opt/npm-global/bin /opt/npm-global/lib
+
+# --- Keep secrets out of code-server's own debug and trace log --------------
+# At debug and trace code-server logs whole environments (at start and for
+# every new terminal) and what is typed and printed in terminals; the
+# environment holds the Anthropic API key, the env_vars values and the
+# Supervisor token. The patch logs variable names only and keeps the terminal
+# process at info. log_level still sets code-server's level. It fails the build
+# on another code-server version or when a line does not match exactly once;
+# the grep fails it when the script does nothing.
+RUN node /opt/patches/patch-code-server-log-secrets.mjs /usr/local/lib/code-server \
+  | grep -Fx 'code-server logs environment variable names only; no terminal content'
 
 # --- ACP Client extension, into the BUILTIN dir -----------------------------
 # Upstream's init-code-server purges /data/vscode/extensions/<id>* for every
