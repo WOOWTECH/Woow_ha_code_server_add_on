@@ -55,13 +55,13 @@ Since 0.1.26 the add-on keeps secrets out of the lines below at every `log_level
 - **code-server's environment.** From 0.1.21 to 0.1.25, `debug` and `trace` wrote code-server's environment whenever a terminal opened, and `trace` also when the IDE started: `anthropic_api_key`, the `env_vars` values and the add-on's Supervisor token. It went to the add-on log and to files in `/data/vscode/logs`. Now only the names of the variables are written.
 - **Terminal content.** From 0.1.21 to 0.1.25, `trace` wrote everything typed and shown in the IDE's terminals to `/data/vscode/logs`, and `debug` wrote the command lines. The terminal process now logs `info` at most.
 
-`debug` and `trace` are still very detailed: they contain, for example, file paths, extension names and what extensions log themselves. Use them while troubleshooting, and read such a log before you share it. Programs you start, and `packages` or `init_commands`, can still print secrets of their own.
+`debug` and `trace` are still very detailed: they contain, for example, file paths, extension names and what extensions log themselves. One known case: at `trace` the IDE logs the request it sends when you sign in to a server with OAuth, for example an MCP server, which can include that server's client secret. Use these levels while troubleshooting, and read such a log before you share it. Programs you start, and `packages` or `init_commands`, can still print secrets of their own.
 
 **If you have used `trace` or `debug` before 0.1.26:**
 
 1. Set `log_level` back to `info` and restart the add-on.
-2. Change the direct access password, the Anthropic API key and the secrets in `env_vars` that were set at the time, the MySQL and MQTT passwords if you use those services, and any secret you typed or displayed in a terminal. The Supervisor token needs no action: the Supervisor issues a new one at every start of the add-on.
-3. Delete the older folders in `/data/vscode/logs`, for example in a terminal with `ls /data/vscode/logs` and `rm -r /data/vscode/logs/<folder>`. The newest folder belongs to the running IDE.
+2. Change the direct access password, the Anthropic API key and the secrets in `env_vars` that were set at the time, the MySQL and MQTT passwords if you use those services, and any secret you typed or displayed in a terminal. If you signed in to an MCP server from the IDE while `trace` was set, also renew that sign-in and its client secret. The Supervisor token needs no action: the Supervisor issues a new one at every start of the add-on.
+3. Open the IDE once after that restart, so that it starts a new log folder. Then delete every older folder in `/data/vscode/logs`, for example in the IDE's terminal with `ls /data/vscode/logs` and `rm -r /data/vscode/logs/<folder>`. The folder names are dates and times; keep only the one created after the restart.
 4. Updating does not remove old lines from the Home Assistant host's log. Backups of the add-on leave out `/data/vscode/logs`.
 
 ### Git author defaults
