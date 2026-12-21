@@ -2,9 +2,10 @@ configuration:
   log_level:
     name: 日誌等級
     description: >-
-      控制 bashio（init-woow 開機階段）與 code-server 自身輸出的詳細程度。
-      排查 pi 狀態初始化或 settings.json 合併問題時用 `debug`；
-      想安靜一點用 `warning`。
+      控制開機腳本與 code-server 輸出的詳細程度。開機腳本最多只記到 `info`；
+      想安靜一點用 `warning`。`debug` 和 `trace` 是排查 code-server 用的：
+      這時每次開終端機，code-server 都會把環境變數寫進日誌，包括 Anthropic
+      API key 和 `env_vars` 的值。這種日誌請不要外傳。
   config_path:
     name: 工作目錄
     description: >-
@@ -23,8 +24,9 @@ configuration:
   timezone:
     name: 時區
     description: >-
-      IANA 時區名稱（例如 `Asia/Taipei`、`America/New_York`）。空白 = 沿用
-      base image 預設。只影響 add-on 日誌的時間戳記。
+      IANA 時區名稱（例如 `Asia/Taipei`、`America/New_York`），套用到 IDE、
+      終端機和在裡面執行的程式。空白 = 跟 Home Assistant 系統時區相同。
+      名稱無效時不會套用，只在日誌留下警告。`env_vars` 裡的 `TZ` 優先。
   pi_default_provider:
     name: pi 預設供應商
     description: >-

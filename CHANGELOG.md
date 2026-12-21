@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.26
+
+- **Action needed if you have ever set `log_level` to `trace` or `debug`:** change the passwords and keys that were set at the time. These are the direct access password, the Anthropic API key, any secret in `env_vars`, and the passwords of the MySQL (MariaDB) and MQTT (Mosquitto) services if you use them. Up to 0.1.25 the add-on wrote them to its log. Updating does not remove the old lines.
+- The add-on's startup scripts no longer write options or Supervisor responses to the log at any `log_level`. They now log `info` at most. All `log_level` values stay available, and code-server still gets the level you choose.
+- **code-server itself still writes secrets at `debug` and `trace`.** Whenever a terminal opens it logs its environment, including the Anthropic API key, the `env_vars` values and the add-on's Supervisor token. This release does not change that. Use these levels only while troubleshooting, do not share the log, and set `info` again afterwards. See "Log level and secrets" in the Documentation.
+- The `timezone` option now works: code-server, its terminals, Pi, Claude Code, Codex and the connectors use the time zone you set. Before, they always used the Home Assistant system time zone. If you filled in this option earlier, times in the IDE change to that zone after the update.
+- An empty `timezone` still follows the Home Assistant system time zone. An invalid name only logs a warning. A `TZ` entry in `env_vars` takes priority.
+
+### 繁體中文
+
+- **曾把「日誌等級」設成 `trace` 或 `debug` 的人請處理：** 更換當時填過的密碼和金鑰，包括直連密碼、Anthropic API key、`env_vars` 裡的機密值；有使用 MySQL（MariaDB）或 MQTT（Mosquitto）服務的，也請更換它們的密碼。0.1.25 以前，外掛會把這些內容寫進日誌。更新不會清掉舊的日誌內容。
+- 不論「日誌等級」設成什麼，外掛的開機腳本都不再把選項或 Supervisor 的回應寫進日誌，最多只記到 `info`。所有等級選項都保留，code-server 仍會套用你選的等級。
+- **code-server 本身在 `debug` 和 `trace` 仍會寫出機密。** 每次開終端機，它都會記下自己的環境變數，包括 Anthropic API key、`env_vars` 的值和外掛的 Supervisor token。這一版沒有改變這一點。請只在排查問題時使用這兩個等級，日誌不要外傳，用完改回 `info`。詳見說明文件的「Log level and secrets」。
+- 「時區」選項現在有效：code-server、終端機、Pi、Claude Code、Codex 和連接器都會使用你設定的時區。以前一律使用 Home Assistant 的系統時區。如果你先前填過這個選項，更新後 IDE 裡的時間會變成該時區。
+- 「時區」留空時，仍跟 Home Assistant 系統時區相同。名稱無效時只留下警告。`env_vars` 裡的 `TZ` 優先。
+
 ## 0.1.25
 
 - Set an optional Git author name and email for the terminal and Pi in Configuration.

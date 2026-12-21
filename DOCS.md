@@ -24,11 +24,11 @@ pi's state (login, sessions, skills, model config) is **private to this add-on**
 
 | Option | Type | Default | Notes |
 |---|---|---|---|
-| `log_level` | `trace`\|`debug`\|`info`\|`notice`\|`warning`\|`error`\|`fatal` | `info` | How much the add-on's startup scripts **and code-server itself** log. code-server gets `--log`: `trace`, `debug`, `info` and `error` as named, `notice` → `info`, `warning` → `warn`, `fatal` → `error`. Until 0.1.21 only the startup scripts followed it. |
+| `log_level` | `trace`\|`debug`\|`info`\|`notice`\|`warning`\|`error`\|`fatal` | `info` | How much the add-on's startup scripts **and code-server itself** log. code-server gets `--log`: `trace`, `debug`, `info` and `error` as named, `notice` → `info`, `warning` → `warn`, `fatal` → `error`. Until 0.1.21 only the startup scripts followed it. Since 0.1.26 the startup scripts never log more than `info`, because their `trace` and `debug` lines contained passwords. **`debug` and `trace` still expose secrets through code-server itself**, see "Log level and secrets". |
 | `config_path` | string | `/share/projects` | The folder code-server opens on startup. Must exist under one of the mapped shares. |
 | `packages` | list of string | `[]` | Inherited from upstream. Escape hatch, unused by this add-on's own wiring. Runs as root after this add-on's own startup steps (reset checks, pi-state seeding) have finished, and sees the environment they publish, including `PI_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DISABLE_AUTOUPDATER`, the `env_vars` entries, and `ANTHROPIC_API_KEY` when `anthropic_api_key` is set (code-server's terminals already get the same values). Earlier versions could run it before or during those steps, so a command that prepared something for them no longer runs first. When the reset checks stop the start it does not run at all: upstream's `init-user`, which runs it, waits for this add-on's startup script and was not started when that script stopped (seen on a built image; see `/data/.woow-reset-pi-state` below). |
 | `init_commands` | list of string | `[]` | Inherited from upstream. Escape hatch, unused by this add-on's own wiring. Runs as root after this add-on's own startup steps (reset checks, pi-state seeding) have finished, and sees the environment they publish, including `PI_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DISABLE_AUTOUPDATER`, the `env_vars` entries, and `ANTHROPIC_API_KEY` when `anthropic_api_key` is set (code-server's terminals already get the same values). Earlier versions could run it before or during those steps, so a command that prepared something for them no longer runs first. When the reset checks stop the start it does not run at all: upstream's `init-user`, which runs it, waits for this add-on's startup script and was not started when that script stopped (seen on a built image; see `/data/.woow-reset-pi-state` below). |
-| `timezone` | string (optional) | empty | IANA timezone. Affects add-on log timestamps. |
+| `timezone` | string (optional) | empty | IANA time zone, for example `Asia/Taipei`, for the IDE, its terminals and the programs started there. Empty follows the Home Assistant system time zone. See "Time zone". |
 | `pi_default_provider` | string (optional) | empty | Applied only when this add-on's pi has no `settings.json` yet — i.e. before the first `pi login`. |
 | `pi_default_model` | string (optional) | empty | Paired with `pi_default_provider`. |
 | `git_user_name` | string (optional) | empty | Default author name for Git commits in the terminal and Pi, up to 100 characters. |
@@ -37,6 +37,21 @@ pi's state (login, sessions, skills, model config) is **private to this add-on**
 | `reset_pi_state` | bool | `false` | Disabled since 0.1.22: the add-on no longer resets anything. An enabled option or a receipt left by an earlier reset (below) stops startup for review; the reset deletes nothing and no longer saves the add-on's options. The option is read through bashio's cache, which the add-on's first option read of a start fills (per bashio v0.19.0's source; not inspected in a built image), so turning it on while the add-on is starting is not noticed by that start. |
 | `acknowledge_reset_receipt` | string (optional) | empty | Since 0.1.23. Leave it empty. Only for an install where every start stops on a receipt left by 0.1.21: the receipt id shown in the stop line, to keep that receipt under a new name and start. See "Recovering from a stopped start". Clear it after the add-on has started; while it is set and there is no receipt, each start logs a warning. |
 | `env_vars` | list of `{name, value}` | `[]` | Advanced escape hatch, exported to code-server, its extension host, and every integrated terminal. |
+
+### Time zone
+
+Since 0.1.26 `timezone` sets the time zone (`TZ`) of code-server, its terminals and extensions, Pi, Claude Code, Codex and the connectors. It decides, for example, what `date` prints and the time zone recorded in new Git commits. Before 0.1.26 the option had no effect: everything kept the Home Assistant system time zone.
+
+- Empty (the default) follows the Home Assistant system time zone, as before.
+- An unknown name changes nothing and leaves a warning in the add-on log. Names are case-sensitive, and old aliases such as `US/Pacific` are not in the image; use `America/Los_Angeles`.
+- A `TZ` entry in `env_vars` takes priority over this option.
+- Home Assistant itself and files that already exist are not changed.
+
+### Log level and secrets
+
+- **Startup scripts.** Until 0.1.25, `log_level: trace` wrote all of the add-on's options to the add-on log, including `direct_password`, `anthropic_api_key` and the `env_vars` values. `debug` and `trace` also wrote the passwords of the MySQL (MariaDB) and MQTT (Mosquitto) services when those are available. Since 0.1.26 the startup scripts never log more than `info`, at any `log_level`.
+- **code-server.** At `debug` and `trace`, code-server itself writes its environment whenever a terminal opens. That includes `anthropic_api_key`, the `env_vars` values and the add-on's Supervisor token. It goes to the add-on log and to files in `/data/vscode/logs`. This is code-server's own behaviour and 0.1.26 does not change it. Use these two levels only while troubleshooting, and do not share such a log.
+- **If you have used `trace` or `debug`:** change any direct access password, Anthropic API key and secret in `env_vars` that was set at the time, and the MySQL and MQTT passwords if you use those services. Updating does not remove old lines from the Home Assistant host's log. Set `log_level` back to `info`; you can delete the folders in `/data/vscode/logs`.
 
 ### Git author defaults
 

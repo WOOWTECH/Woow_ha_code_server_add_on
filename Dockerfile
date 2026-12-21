@@ -50,6 +50,26 @@ RUN set -euo pipefail; \
     [ "$(grep -c -- '--log' "$run")" = 1 ]; \
     bash -n "$run"
 
+# bashio prints secrets at trace and debug: bashio::jq traces its arguments,
+# and bashio::config passes it the add-on's whole options (direct_password,
+# anthropic_api_key, env_vars); bashio::api.supervisor logs full Supervisor
+# responses at debug, which for the mysql and mqtt services include their
+# passwords. bashio::log.log is the one function every level goes through, so
+# stop it there: no script prints above INFO, whatever log_level or an env_vars
+# LOG_LEVEL entry says. log_level keeps all its values and code-server still
+# gets its own level (--log, above). Fail the build if upstream changes the
+# line, and check the result with a made-up value.
+RUN set -euo pipefail; \
+    lib=/usr/lib/bashio; \
+    old='    if [[ "${level}" -gt "${__BASHIO_LOG_LEVEL}" ]]; then'; \
+    new='    if [[ "${level}" -gt "${__BASHIO_LOG_LEVEL}" || "${level}" -gt "${__BASHIO_LOG_LEVEL_INFO}" ]]; then'; \
+    [ "$(grep -Fxc "$old" "$lib/log.sh")" = 1 ]; \
+    OLD="$old" NEW="$new" python3 -c 'import os,sys; p=sys.argv[1]; s=open(p).read(); o=os.environ["OLD"]+"\n"; assert s.count(o)==1; open(p,"w").write(s.replace(o, os.environ["NEW"]+"\n"))' "$lib/log.sh"; \
+    [ "$(grep -Fxc "$new" "$lib/log.sh")" = 1 ]; \
+    out="$(LOG_LEVEL=8 bash -c 'source "$1/bashio.sh"; bashio::log.level trace; bashio::jq "{\"k\":\"canary-value\"}" .k >/dev/null; bashio::log.debug canary-value; bashio::log.info shown' _ "$lib" 2>&1)"; \
+    grep -Fq shown <<<"$out"; \
+    if grep -Fq canary-value <<<"$out"; then echo "bashio still prints trace or debug lines" >&2; exit 1; fi
+
 # Upstream init-mysql and init-mosquitto probe the optional mysql / mqtt
 # services with `bashio::services.available`, i.e. GET /services/<name>. When
 # no provider is running, Supervisor answers "Service not enabled" and bashio
