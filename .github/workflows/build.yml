@@ -133,6 +133,15 @@ jobs:
       - name: log_level reaches code-server as --log
         run: sh tests/code-server-log-level.sh
 
+      - name: timezone reaches the IDE and its terminals
+        run: python3 -I -B tests/timezone.py
+
+      - name: bashio never prints options or Supervisor responses
+        run: python3 -I -B tests/bashio-log-cap.py
+
+      - name: code-server's debug and trace lines carry no secrets
+        run: node --test tests/code-server-log-secrets.test.mjs
+
   # A version with a Release is what the App Store ships (registry
   # ref_policy: release), so its image is never rebuilt under the same tag.
   # Pushes that do not bump config.yaml therefore build only on PRs; the next
