@@ -3,11 +3,12 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // At trace and debug VS Code logs whole environments (server start, every new
-// terminal) and, in the terminal process, everything typed and printed. In this
-// add-on the environment holds the Anthropic API key, the env_vars values and
-// the Supervisor token. Keep the messages but log variable names only; the
-// terminal process, whose trace and debug lines are terminal content, stops
-// writing those two levels. An OAuth token request, which carries the client
+// terminal) and, in the terminal process, everything typed and printed. In the
+// HA add-on the environment holds the Anthropic API key, the env_vars values and
+// the Supervisor token; in the podman package (and the PaaS image built on it)
+// the extra environment variables and the platform's API keys and Git token.
+// Keep the messages but log variable names only; the terminal process, whose
+// trace and debug lines are terminal content, stops writing those two levels. An OAuth token request, which carries the client
 // secret, is logged with its field names only. At trace with VSCODE_TRACE_STORAGE
 // set, the settings database logs every SQL statement with its values filled in
 // and every item it writes; the statement and the item names stay, the values

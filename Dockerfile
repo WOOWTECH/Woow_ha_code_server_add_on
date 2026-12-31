@@ -204,9 +204,10 @@ ARG CODEX_ACP_VERSION=2.12.1
 # path-utils.js" count; pi 1.x has a single path-utils.js and one bundle chunk
 # (checked on 1.7.0 for contract 1.4: both hunks still apply).
 #
-# patches/ is byte-identical with Woow_podman_code_server_package (except
-# patch-code-server-log-secrets.mjs, which only this add-on has), and since
-# contract 1.4 so is the search root: both install pi into /opt/woow-pi.
+# patches/ is byte-identical with Woow_podman_code_server_package (since 4.151.0
+# also patch-code-server-log-secrets.mjs, which podman applies to
+# /usr/lib/code-server), and since contract 1.4 so is the search root: both
+# install pi into /opt/woow-pi.
 #
 # f1-verify.mjs ships alongside it, and tests/smoke-pi-integration.sh runs it
 # against the LIVE add-on. That check is the important half: the original
