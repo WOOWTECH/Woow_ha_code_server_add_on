@@ -267,9 +267,9 @@ BASE=https://paas-cs-<workspace>-<id>.woowtech.io
 | # | Assertion | Command | Expected |
 |---|---|---|---|
 | P31 | Origin is a secure context | browser at `$BASE`, console: `window.isSecureContext` | `true` (HA/k3s via trusted cert; podman via `http://127.0.0.1:18443` or the optional tailscale sidecar) |
-| P32 `GATE` | Webview ServiceWorker registers | browser console: `navigator.serviceWorker.getRegistrations().then(r=>console.log(r.map(x=>x.scope)))` | includes a scope ending `/stable-<commit>/static/out/vs/workbench/contrib/webview/browser/pre/`, where `<commit>` is the second field of `CX code-server --version \| head -1` (4.151.0: `65ea9ef6762a592e3cf1bf0d5ca810d8d86b86f4`) |
+| P32 `GATE` | Webview ServiceWorker registers | browser console: `navigator.serviceWorker.getRegistrations().then(r=>console.log(r.map(x=>x.scope)))` | includes a scope ending `/stable-<commit>/static/out/vs/workbench/contrib/webview/browser/pre/`, where `<commit>` is the second field of `CX code-server --version \| head -1` (4.151.0: `65ea9ef6762a592e3cf1bf0d5ca810d8d86b86f4`). HA (base 8.0.0): `/stable-<commit>-<mark>/static/…/pre/`, where `<mark>` is 8 hex characters the base adds at build time |
 | P33 `GATE` | Chat webview renders and round-trips | open the ACP sidebar, send "say ok" | a reply renders; console free of `'crypto.subtle' is not available` and `Could not register service worker: SecurityError` |
-| P34 | The webview host is served | `C=$(CX code-server --version \| awk 'NR==1{print $2}'); curl -o /dev/null -w '%{http_code}' "$BASE/stable-$C/static/out/vs/workbench/contrib/webview/browser/pre/service-worker.js"` | `200` |
+| P34 | The webview host is served | `C=$(CX code-server --version \| awk 'NR==1{print $2}'); curl -o /dev/null -w '%{http_code}' "$BASE/stable-$C/static/out/vs/workbench/contrib/webview/browser/pre/service-worker.js"` | `200`. HA (base 8.0.0): use `stable-$C-<mark>`, the path segment of P32's scope; `stable-$C` alone is not served there |
 | P35 | The PWA SW scope header survives the proxy | `curl -sI "$BASE/_static/out/browser/serviceWorker.js" \| grep -i service-worker-allowed` | `Service-Worker-Allowed: /` |
 | P36 | Long-lived WebSocket survives idle | leave the tab idle 150 s, then type in the editor | no "Connection lost" that fails to auto-recover (Cloudflare closes idle WS at 100 s on HA **and** k3s) |
 | P37 | No ServiceWorker-stubbing shim is in the path | `CX sh -c 'test ! -f /etc/nginx/nginx.conf \|\| ! grep -q "SW.register" /etc/nginx/nginx.conf'` | exit 0 — the pi-agent add-on's `</head>` shim **must never** be copied here; it neutralises `navigator.serviceWorker` and would blank the chat panel |
@@ -518,6 +518,7 @@ Never bump one target alone. The old lockstep rationale ("the shared volume sche
 - `CODE_SERVER_VERSION` 4.139.1 → **4.151.0** (Code 1.151.0; the HA base `hassio-addons/vscode` moves 7.2.0 → 8.0.0, released 2026-12-30, which ships 4.151.0). 4.151.0 fixes the upstream advisories GHSA-gcvg-jpfh-4xm8 (fixed in 4.141.1) and GHSA-rxmr-m2mw-855x (fixed in 4.151.0). The Node bundled with code-server, which runs only the IDE, moves 24.20.0 → 24.22.3; `NODE_MAJOR` (22, the Node the agents run on) is unchanged.
 - P01 expects `4.151.0` and `with Code 1.151.0`; §3 (Image) and §5.2 name the 8.0.0 base. 8.0.0 vendors 5 extensions (7.2.0 had 8; keesschollaart.vscode-home-assistant, LogFileHighlighter, materialdesignicons-intellisense and errorlens are gone).
 - P32/P34 no longer hard-code a commit (the literal was code-server 4.135.0's); they take it from `code-server --version`.
+- P32/P34 on HA: base 8.0.0 (`webviews_over_http.py`) appends `-<mark>` (8 hex characters, a hash of its changed files) to the static path, so HA serves `/stable-<commit>-<mark>/static/…` and the checks take the path from P32's scope there.
 - No other §2 value changes.
 
 ### 1.7 — 2026-12-22

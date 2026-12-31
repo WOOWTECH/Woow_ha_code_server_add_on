@@ -26,6 +26,16 @@ function logged(code) {
     new Function('o', code).call({ _logger: logger }, new URLSearchParams({ MY_ENDPOINT: SECRET, client_secret: SECRET }));
   } else if (code.startsWith('startParams')) {
     logger.trace(new Function('p', `return \`${code}`)({ env }));
+  } else if (code.includes('updateItems()')) {
+    // The bundle's own Map and Set printers, as in code-server 4.151.0.
+    const printers = 'function cU(r){let t=[];return r.forEach((e,n)=>{t.push(`${n} => ${e}`)}),`Map(${r.size}) {${t.join(", ")}}`}function dU(r){let t=[];return r.forEach(e=>{t.push(e)}),`Set(${r.size}) {${t.join(", ")}}`}';
+    const e = { insert: new Map([['MY_ENDPOINT', SECRET]]), delete: new Set(['old-key']) };
+    new Function('e', `${printers};${code}`).call({ logger, name: 'application' }, e);
+  } else if (code.startsWith('function wS(')) {
+    // The rest of the function, as in code-server 4.151.0, then the arguments the server logs.
+    const rest = '<"u"&&(t["connection-token"]="<redacted>"),typeof t["agent-host-bridge-connection-token"]<"u"&&(t["agent-host-bridge-connection-token"]="<redacted>"),t}';
+    const args = { MY_ENDPOINT: '/config', password: SECRET, 'hashed-password': SECRET, 'github-auth': SECRET, 'connection-token': SECRET };
+    logger.trace('process arguments:', new Function(`${code}${rest};return wS`)()(args));
   } else if (code.includes('Trace (event)')) {
     // What SQLite reports for VS Code's prepared INSERT: the bound values filled in.
     const sql = `INSERT INTO ItemTable VALUES ('MY_ENDPOINT','${SECRET}') ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value != excluded.value`;

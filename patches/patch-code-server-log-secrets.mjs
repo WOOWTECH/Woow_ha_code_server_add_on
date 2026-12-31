@@ -8,9 +8,11 @@ import { pathToFileURL } from 'node:url';
 // the Supervisor token. Keep the messages but log variable names only; the
 // terminal process, whose trace and debug lines are terminal content, stops
 // writing those two levels. An OAuth token request, which carries the client
-// secret, is logged with its field names only. At trace the settings database
-// logs every SQL statement with its values filled in; it keeps the statement
-// and drops the values. Strings are from code-server 4.151.0 (the same files on
+// secret, is logged with its field names only. At trace with VSCODE_TRACE_STORAGE
+// set, the settings database logs every SQL statement with its values filled in
+// and every item it writes; the statement and the item names stay, the values
+// go. The process arguments are logged without password, hashed-password and
+// github-auth. Strings are from code-server 4.151.0 (the same files on
 // amd64 and arm64). A new version has to be reviewed for new lines.
 export const VERSION = '4.151.0';
 const shellEnvironment = (log, env, raw, result) => [
@@ -29,6 +31,15 @@ export const EDITS = {
     // filled in. Of the statements this database runs, only INSERT carries values.
     ['this.logger.isTracing&&s.db.on("trace",a=>this.logger.trace(`[storage ${this.name}] Trace (event): ${a}`))',
      'this.logger.isTracing&&s.db.on("trace",a=>this.logger.trace(`[storage ${this.name}] Trace (event): ${String(a).split(" VALUES ")[0]}`))'],
+    // Same switch (trace and VSCODE_TRACE_STORAGE): the items to write, keys and
+    // values (cU prints a Map as key => value). Keep the keys only.
+    ['this.logger.trace(`[storage ${this.name}] updateItems(): insert(${e.insert?cU(e.insert):"0"}), delete(${e.delete?dU(e.delete):"0"})`)',
+     'this.logger.trace(`[storage ${this.name}] updateItems(): insert(${e.insert?dU(new Set(e.insert.keys())):"0"}), delete(${e.delete?dU(e.delete):"0"})`)'],
+    // The server's trace "process arguments:" line: code-server passes its own
+    // arguments on, github-auth (from GITHUB_TOKEN) among them; upstream masks only
+    // the connection tokens. This copy is used for that log line only.
+    ['function wS(r){let t={...r};return typeof t["connection-token"]',
+     'function wS(r){let t={...r};for(let k of["password","hashed-password","github-auth"])typeof t[k]<"u"&&(t[k]="<redacted>");return typeof t["connection-token"]'],
   ],
   'vs/platform/terminal/node/ptyHostMain.js': [
     ['trace(e,...t){this.logger.trace(e,...t)}debug(e,...t){this.logger.debug(e,...t)}', 'trace(){}debug(){}'],
