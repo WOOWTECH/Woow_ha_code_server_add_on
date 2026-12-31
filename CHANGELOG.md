@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.28
+
+- **code-server 4.139.1 → 4.151.0 (Code 1.151.0), for two security fixes.** The base moves from `hassio-addons/vscode` 7.2.0 to 8.0.0 (debian-base 9.6.0, bashio 0.20.0), which ships 4.151.0.
+- **GHSA-gcvg-jpfh-4xm8 (high):** a crafted compressed request could run code through the Brotli decoder of code-server's bundled Node.js, before any login. code-server now bundles a fixed Node.js and refuses compressed request bodies. Here code-server is reached through Home Assistant, but it listens on port 1337 inside the add-on, where other add-ons can reach it without a login, so update.
+- **GHSA-rxmr-m2mw-855x (high):** a crafted session cookie could make code-server use gigabytes of memory. This affects code-server's own password login only, which this add-on does not use (`--auth none`; the optional direct port uses its own password). It is fixed in the same version.
+- argon2 moves from 0.44 to 0.45, and code-server sets the `Secure` flag of its session cookie from `X-Forwarded-Proto` or `Forwarded`. Both belong to code-server's password login, so nothing changes here.
+- The masking of secrets in code-server's `debug` and `trace` log (0.1.26, 0.1.27) was checked again on 4.151.0 and still applies. New: at `trace`, the IDE's settings database logs its statements without the values.
+- **From the new base:** Spook replaces the Home Assistant Config Helper. Config Helper, Material Design Icons Intellisense, Error Lens and Log File Highlighter are no longer included; install one yourself to keep it. For the Home Assistant suggestions, install Spook 6.2.1 or later in Home Assistant.
+- From the new base: when the browser is disconnected for more than 10 minutes (it was 3 hours), the IDE frees that session and you may have to reload the window. The chat sidebar runs in that session, so a chat left running in a closed tab may stop.
+- From the new base: VS Code webviews also open on plain HTTP pages. The chat sidebar has not been tested that way yet; keep opening Home Assistant over HTTPS, as the Documentation says. Workspace Trust was already off in this add-on.
+- Pi, Claude Code, Codex, the connectors, the options and the data layout are unchanged.
+
+### 繁體中文
+
+- **code-server 4.139.1 → 4.151.0（Code 1.151.0），修兩個安全問題。** 底層從 `hassio-addons/vscode` 7.2.0 換到 8.0.0（debian-base 9.6.0、bashio 0.20.0），它內含 4.151.0。
+- **GHSA-gcvg-jpfh-4xm8（高）：** 特製的壓縮請求可以在登入前，經由 code-server 內附 Node.js 的 Brotli 解碼器執行程式。code-server 現在內附已修正的 Node.js，並拒收壓縮過的請求內容。這裡的 code-server 是經 Home Assistant 開啟，但它在外掛裡聽 1337 埠，其他外掛不用登入就連得到，所以請更新。
+- **GHSA-rxmr-m2mw-855x（高）：** 特製的 session cookie 可以讓 code-server 吃掉好幾 GB 記憶體。這只影響 code-server 自己的密碼登入，本外掛沒有用（`--auth none`；選用的直連埠用自己的密碼）。同一版一起修好。
+- argon2 從 0.44 升到 0.45，code-server 也改依 `X-Forwarded-Proto` 或 `Forwarded` 決定 session cookie 的 `Secure` 旗標。兩者都屬於 code-server 的密碼登入，這裡沒有變化。
+- code-server 在 `debug`、`trace` 日誌裡遮掉機密的做法（0.1.26、0.1.27）已在 4.151.0 重新核對，照樣有效。新增：在 `trace` 下，IDE 的設定資料庫記錄指令時不再帶出內容值。
+- **新底層帶來的變化：** Spook 取代 Home Assistant Config Helper。Config Helper、Material Design Icons Intellisense、Error Lens、Log File Highlighter 不再內附，要用請自己安裝，裝了會保留。要有 Home Assistant 的自動完成，請在 Home Assistant 安裝 Spook 6.2.1 以上。
+- 新底層：瀏覽器斷線超過 10 分鐘（原本 3 小時），IDE 會釋放那個工作階段，可能要重新載入視窗。聊天側欄在那個工作階段裡執行，所以關掉分頁後還在跑的對話可能會停。
+- 新底層：VS Code 的 webview 在一般 HTTP 頁面也能打開。聊天側欄還沒用這種方式測過，請照說明文件繼續用 HTTPS 開 Home Assistant。本外掛原本就關閉了 Workspace Trust。
+- Pi、Claude Code、Codex、連接器、選項與資料位置都沒有變。
+
 ## 0.1.27
 
 - **New option: Reset confirmation code (`reset_code`).** The agent state can be reset again: the logins, sessions, skills and MCP settings of Pi, Claude Code and Codex, and the sign-ins of the built-in connectors. (1) Enter `NEW`, save and restart; nothing is deleted. (2) Copy the code from the lines starting with `reset_code:` in the Log tab. (3) Enter it in place of `NEW` and save. (4) Restart. (5) Clear the field and sign in again.

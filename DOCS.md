@@ -56,6 +56,7 @@ Since 0.1.26 the add-on keeps secrets out of the lines below at every `log_level
 - **code-server's environment.** From 0.1.21 to 0.1.25, `debug` and `trace` wrote code-server's environment whenever a terminal opened, and `trace` also when the IDE started: `anthropic_api_key`, the `env_vars` values and the add-on's Supervisor token. It went to the add-on log and to files in `/data/vscode/logs`. Now only the names of the variables are written.
 - **Terminal content.** From 0.1.21 to 0.1.25, `trace` wrote everything typed and shown in the IDE's terminals to `/data/vscode/logs`, and `debug` wrote the command lines. The terminal process now logs `info` at most.
 - **OAuth sign-ins (since 0.1.27).** Until 0.1.26, at `trace`, the IDE wrote the token request of an OAuth sign-in, for example to an MCP server, to its log, including the client secret. Now only the names of its fields are written.
+- **Settings database (since 0.1.28).** code-server 4.151.0 added a `trace` line that writes every statement of the IDE's settings database together with the values it stores. The add-on writes the statement without the values. Earlier versions of the add-on did not have this line, so nothing needs to be done about it.
 
 `debug` and `trace` are still very detailed: they contain, for example, file paths, extension names and what extensions log themselves. Use these levels while troubleshooting, and read such a log before you share it. Programs you start, and `packages` or `init_commands`, can still print secrets of their own.
 

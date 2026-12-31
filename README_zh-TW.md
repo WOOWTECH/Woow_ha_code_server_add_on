@@ -4,7 +4,7 @@
 
 
 [![HA add-on](https://img.shields.io/badge/Home%20Assistant-Add--on-41BDF5)](https://www.home-assistant.io/)
-[![code-server](https://img.shields.io/badge/code--server-4.139.1-blueviolet)](https://github.com/coder/code-server)
+[![code-server](https://img.shields.io/badge/code--server-4.151.0-blueviolet)](https://github.com/coder/code-server)
 [![pi-coding-agent](https://img.shields.io/badge/pi--coding--agent-1.7.0-blue)](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)
 [![ACP](https://img.shields.io/badge/ACP%20client-formulahendry.acp--client%400.2.0-green)](https://open-vsx.org/extension/formulahendry/acp-client)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -24,7 +24,7 @@
 | | |
 |---|---|
 | **UI** | Home Assistant 側邊欄（ingress），第一次開機自動啟用 |
-| **IDE** | code-server 4.139.1，疊在 `hassio-addons/vscode:7.2.0` 上——HA/YAML/MDI extension、`ha` CLI、oh-my-zsh 全部保留 |
+| **IDE** | code-server 4.151.0，疊在 `hassio-addons/vscode:8.0.0` 上——上游的 Spook 與 YAML extension、`ha` CLI、oh-my-zsh 全部保留 |
 | **Agent** | pi 1.7.0，右側 ACP chat panel 直接可用；每個 terminal 的 PATH 上都有 `pi` |
 | **Claude Code** | Claude Code 2.1.331：每個 terminal 都能直接 `claude`；ACP chat panel 多一個 **Claude Code** 代理（`claude-agent-acp` 0.114.0）；另有官方擴充。在終端機執行 `claude` 登入一次，或填選填的 `anthropic_api_key` 選項；狀態放在 `/data/pi-agent/claude` |
 | **Workspace** | 可設定的 `config_path`（預設 `/share/projects`） |

@@ -1,4 +1,4 @@
-ARG BUILD_FROM=ghcr.io/hassio-addons/vscode/amd64:7.2.0
+ARG BUILD_FROM=ghcr.io/hassio-addons/vscode/amd64:8.0.0
 FROM docker.io/library/node:22.23.4-bookworm-slim AS connector-vsix
 WORKDIR /build/extensions
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
@@ -247,7 +247,8 @@ RUN mkdir -p /opt/npm-global/bin /opt/npm-global/lib
 # every new terminal) and what is typed and printed in terminals; the
 # environment holds the Anthropic API key, the env_vars values and the
 # Supervisor token. The patch logs variable names only and keeps the terminal
-# process at info; an OAuth token request is logged with its field names only.
+# process at info; an OAuth token request is logged with its field names only,
+# and a statement of the settings database without its values (since 4.151.0).
 # log_level still sets code-server's level. It fails the build
 # on another code-server version or when a line does not match exactly once;
 # the grep fails it when the script does nothing.

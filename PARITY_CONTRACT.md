@@ -39,7 +39,7 @@ These are identical on every platform. A target that cannot reach one of these v
 
 | Key | Value | Notes |
 |---|---|---|
-| `CODE_SERVER_VERSION` | `4.139.1` | Code `1.139.1`. Matches the HA base `hassio-addons/vscode` v7.2.0, which ships 4.139.1 (its Dockerfile `CODE_SERVER_VERSION`). |
+| `CODE_SERVER_VERSION` | `4.151.0` | Code `1.151.0`. Matches the HA base `hassio-addons/vscode` v8.0.0, which ships 4.151.0 (its Dockerfile `CODE_SERVER_VERSION`). |
 | `PI_CODING_AGENT_VERSION` | `1.7.0` | npm `@earendil-works/pi-coding-agent@1.7.0` (1.4), installed with `npm ci` from the shared `/opt/woow-pi/package.json` + `package-lock.json` (§2.4), separate from the Codex lockfile; `/usr/local/bin/pi` links into it. `patches/fix-unicode-space-paths.mjs` patches the `path-utils.js` module and the bundle chunk the CLI runs. Bumping it is a three-repo operation on the same Asia/Taipei day (§8). |
 | `PI_ACP_VERSION` | `0.0.35` | npm `pi-acp@0.0.35` (1.4), same `/opt/woow-pi` lockfile; `/usr/local/bin/pi-acp` links into it. 0.0.x — expect churn; pin hard. |
 | `CLAUDE_CODE_VERSION` | `2.1.331` | npm `@anthropic-ai/claude-code@2.1.331` (1.4; the npm `stable` tag on the day of the bump) (native binary via its optionalDependencies). Installed in npm's default prefix like pi. Self-update off (`DISABLE_AUTOUPDATER=1`). |
@@ -209,7 +209,7 @@ BASE=https://paas-cs-<workspace>-<id>.woowtech.io
 
 | # | Assertion | Command | Expected |
 |---|---|---|---|
-| P01 | code-server version | `CX code-server --version \| head -1` | starts `4.139.1`, contains `with Code 1.139.1` |
+| P01 | code-server version | `CX code-server --version \| head -1` | starts `4.151.0`, contains `with Code 1.151.0` |
 | P02 | pi version | `CX pi --version` | `1.7.0` exactly |
 | P03 | pi-acp on PATH | `CX sh -c 'command -v pi-acp'` | non-empty |
 | P04 | pi-acp version | `CX jq -r .version /opt/woow-pi/node_modules/pi-acp/package.json` | `0.0.35` exactly (1.4: no longer a global npm package) |
@@ -447,7 +447,7 @@ Reason: the wrapper contract (`pi-code`, `pi.sh`, the `~/.pi` symlink) all hardc
 
 ### 5.2 `Woow_ha_code_server_add_on` — new, layered
 
-Layer on `ghcr.io/hassio-addons/vscode/{arch}:7.2.0` so HA ingress, s6-rc, the `ha` CLI, oh-my-zsh and the 8 vendored extensions keep working untouched. Add: Node 22, pi, pi-acp, the ACP extension into the *builtin* extensions dir, the three shared rootfs files, one s6 oneshot (`init-woow`) that seeds the store, `jq`-merges the seven settings keys and publishes the PI_* env into `/run/s6/container_environment/`, and one dependency edge so it runs before `init-code-server`.
+Layer on `ghcr.io/hassio-addons/vscode/{arch}:8.0.0` so HA ingress, s6-rc, the `ha` CLI, oh-my-zsh and the 5 vendored extensions keep working untouched. Add: Node 22, pi, pi-acp, the ACP extension into the *builtin* extensions dir, the three shared rootfs files, one s6 oneshot (`init-woow`) that seeds the store, `jq`-merges the seven settings keys and publishes the PI_* env into `/run/s6/container_environment/`, and one dependency edge so it runs before `init-code-server`.
 Reason: the entire pi wiring today lives in unversioned supervisor options (`packages` + 7 `init_commands`) that vanish on any options reset, install network failures abort the whole add-on, and the install is unpinned so it froze at pi 0.74.2 forever.
 **Do not** copy the pi-agent add-on's `nginx.conf`. code-server emits relative URLs and needs no prefix rewriting; that shim also stubs out `navigator.serviceWorker`, which would guarantee a blank chat panel (P37).
 
