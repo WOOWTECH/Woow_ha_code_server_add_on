@@ -52,14 +52,14 @@ Via the WOOWTECH HA App Store, or directly:
 
 1. HA → Settings → Add-ons → Add-on Store → ⋮ → Repositories → add `https://github.com/WOOWTECH/Woow_ha_code_server_add_on`.
 2. Install **Woow Code Server**, start it.
-3. Open the Web UI from the sidebar using your Home Assistant HTTPS address; an HTTP LAN address cannot load the ACP chat webview.
+3. Open the Web UI from the sidebar using your Home Assistant HTTPS address. Up to 0.1.27 an HTTP LAN address could not load the ACP chat webview; from 0.1.28 it may load, but that is untested.
 4. Open a terminal and run `pi login` for Pi and `codex login --device-auth` for the separate Codex agent. Each has its own private credential under `/data/pi-agent`.
 
 Full checklist: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## The ACP chat webview
 
-**Open Home Assistant from its HTTPS address.** If you open it from an `http://` address instead (for example `http://<HA-IP>` on your LAN, or `http://<HA-IP>:8123` on older installations), the editor still loads and the ACP sidebar can even show the agent as connected, but the chat panel stays blank and no error or hint appears. This is a browser security rule, not a fault in the add-on.
+**Open Home Assistant from its HTTPS address.** If you open it from an `http://` address instead (for example `http://<HA-IP>` on your LAN, or `http://<HA-IP>:8123` on older installations), the editor still loads and the ACP sidebar can even show the agent as connected, but up to 0.1.27 the chat panel stays blank and no error or hint appears. This is a browser security rule, not a fault in the add-on. From 0.1.28 the new base lets webviews open on HTTP pages, but the chat sidebar has not been tested that way, so keep using HTTPS.
 
 **How to check:** on the blank chat panel, open the browser's developer tools (F12), go to the Console, and type `window.isSecureContext`. If it prints `false`, this is the cause.
 

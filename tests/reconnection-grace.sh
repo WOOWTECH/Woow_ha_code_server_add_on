@@ -20,7 +20,7 @@ cmd=$(sed -n '/old=.options+=(--reconnection-grace-time 600)/,/bash -n "\$run"/p
 patch() { { printf 'set -euo pipefail; run=%s;\n' "$tmp/run"; printf '%s\n' "$cmd"; } > "$tmp/patch.sh"; bash "$tmp/patch.sh"; }
 patch >/dev/null
 grep -Fxq 'options+=(--reconnection-grace-time 10800)' "$tmp/run"
-! grep -Fq -- '--reconnection-grace-time 600' "$tmp/run"
+if grep -Fq -- '--reconnection-grace-time 600' "$tmp/run"; then echo 'the 600-second line is still there' >&2; exit 1; fi
 # The replacement must fail when upstream changes the line.
 sed -i 's/--reconnection-grace-time 10800/--reconnection-grace-time 900/' "$tmp/run"
 if patch >/dev/null 2>&1; then
