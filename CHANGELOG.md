@@ -9,7 +9,7 @@
 - The masking of secrets in code-server's `debug` and `trace` log (0.1.26, 0.1.27) was checked again on 4.151.0 and still applies. New in 4.151.0: at `trace` with `VSCODE_TRACE_STORAGE` set (for example in `env_vars`), the IDE's settings database logs its statements and the items it writes; the add-on keeps the statements and item names and drops the values.
 - **Action needed if `env_vars` had a `GITHUB_TOKEN`, `PASSWORD` or `HASHED_PASSWORD` while `log_level` was `trace` (0.1.21 to 0.1.27):** the IDE wrote these values to its log with its start arguments, and that line also went to the add-on log and the Home Assistant host's log. Revoke the token on GitHub and make a new one, change that password wherever else you use it (it does not log in to this add-on), and delete the older folders in `/data/vscode/logs`; for the host's log see step 4 under "Log level and secrets" in the Documentation. The start arguments now show `github-auth`, `password` and `hashed-password` as `<redacted>`.
 - **From the new base:** Spook replaces the Home Assistant Config Helper. Config Helper, Material Design Icons Intellisense, Error Lens and Log File Highlighter are no longer included; install one yourself to keep it. For the Home Assistant suggestions, install Spook 6.2.1 or later in Home Assistant.
-- From the new base: when the browser is disconnected for more than 10 minutes (it was 3 hours), the IDE frees that session and you may have to reload the window. The chat sidebar runs in that session, so a chat left running in a closed tab may stop.
+- The new base frees the IDE session of a browser that has been disconnected for 10 minutes. The add-on keeps the 3 hours of 0.1.27, because the chat sidebar runs in that session and often runs long tasks.
 - From the new base: VS Code webviews also open on plain HTTP pages. The chat sidebar has not been tested that way yet; keep opening Home Assistant over HTTPS, as the Documentation says. Workspace Trust was already off in this add-on.
 - Pi, Claude Code, Codex, the connectors, the options and the data layout are unchanged.
 
@@ -22,7 +22,7 @@
 - code-server 在 `debug`、`trace` 日誌裡遮掉機密的做法（0.1.26、0.1.27）已在 4.151.0 重新核對，照樣有效。4.151.0 新增：「日誌等級」是 `trace` 而且設了 `VSCODE_TRACE_STORAGE`（例如在 `env_vars`）時，IDE 的設定資料庫會記下指令和寫入的項目；本外掛只留指令和項目名稱，不留內容值。
 - **`env_vars` 裡有 `GITHUB_TOKEN`、`PASSWORD` 或 `HASHED_PASSWORD`，又把「日誌等級」設成 `trace` 過（0.1.21 到 0.1.27）的人請處理：** IDE 會把這些值跟啟動參數一起寫進日誌，這行也會進外掛日誌和 Home Assistant 主機的日誌。請到 GitHub 撤銷 token、重新產生一個；在別處也用同一組密碼的話請改掉（這組密碼不是本外掛的登入密碼）；並刪除 `/data/vscode/logs` 裡較舊的資料夾。主機日誌請看說明文件「Log level and secrets」的第 4 步。現在啟動參數裡的 `github-auth`、`password`、`hashed-password` 都顯示成 `<redacted>`。
 - **新底層帶來的變化：** Spook 取代 Home Assistant Config Helper。Config Helper、Material Design Icons Intellisense、Error Lens、Log File Highlighter 不再內附，要用請自己安裝，裝了會保留。要有 Home Assistant 的自動完成，請在 Home Assistant 安裝 Spook 6.2.1 以上。
-- 新底層：瀏覽器斷線超過 10 分鐘（原本 3 小時），IDE 會釋放那個工作階段，可能要重新載入視窗。聊天側欄在那個工作階段裡執行，所以關掉分頁後還在跑的對話可能會停。
+- 新底層會在瀏覽器斷線 10 分鐘後釋放 IDE 的工作階段；本外掛維持 0.1.27 的 3 小時，因為聊天側欄在那個工作階段裡執行，常跑長任務。
 - 新底層：VS Code 的 webview 在一般 HTTP 頁面也能打開。聊天側欄還沒用這種方式測過，請照說明文件繼續用 HTTPS 開 Home Assistant。本外掛原本就關閉了 Workspace Trust。
 - Pi、Claude Code、Codex、連接器、選項與資料位置都沒有變。
 

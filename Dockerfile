@@ -33,6 +33,21 @@ RUN set -euo pipefail; \
     sed -i 's|^export CLAUDE_CONFIG_DIR="/data/claude"$|export CLAUDE_CONFIG_DIR="/data/pi-agent/claude"|' "$run"; \
     grep -Fxq 'export CLAUDE_CONFIG_DIR="/data/pi-agent/claude"' "$run"
 
+# The upstream run script (hassio-addons vscode 8.0.0) frees the IDE session of
+# a disconnected browser after 10 minutes. The chat sidebar runs in that
+# session and often runs long tasks, so keep code-server's own default of
+# 3 hours (the 0.1.27 behaviour; owner decision 2027-01-01). Replace the one
+# pinned upstream line; fail the build if upstream changes it.
+RUN set -euo pipefail; \
+    run=/etc/s6-overlay/s6-rc.d/code-server/run; \
+    old='options+=(--reconnection-grace-time 600)'; \
+    new='options+=(--reconnection-grace-time 10800)'; \
+    grep -Fxq "$old" "$run"; \
+    OLD="$old" NEW="$new" python3 -c 'import os,sys; p=sys.argv[1]; s=open(p).read(); o=os.environ["OLD"]+"\n"; assert s.count(o)==1; open(p,"w").write(s.replace(o, os.environ["NEW"]+"\n"))' "$run"; \
+    grep -Fxq "$new" "$run"; \
+    [ "$(grep -c -- '--reconnection-grace-time' "$run")" = 1 ]; \
+    bash -n "$run"
+
 # log_level also sets code-server's own log level. The upstream run script
 # passes no --log, and the LOG_LEVEL the base image writes into the s6
 # environment is bashio's numeric level, which code-server ignores (it accepts

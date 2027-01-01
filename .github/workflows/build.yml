@@ -136,6 +136,9 @@ jobs:
       - name: log_level reaches code-server as --log
         run: sh tests/code-server-log-level.sh
 
+      - name: the IDE keeps a disconnected session for 3 hours (not upstream's 10 minutes)
+        run: sh tests/reconnection-grace.sh
+
       - name: timezone reaches the IDE and its terminals; a text LOG_LEVEL in env_vars cannot stop the start
         run: python3 -I -B tests/timezone.py
 
